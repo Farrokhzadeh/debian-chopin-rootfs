@@ -87,6 +87,22 @@ See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
 and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
 Other binary artifacts and raw device backups are not redistributed.
 
+## Installing the root filesystem
+
+Boot a compatible Chopin Linux recovery environment with F2FS support and
+GNU tar. On the stock partition layout, reuse Android `userdata`
+(`/dev/sdc75`); no GPT changes are needed. Preserve the other partitions,
+including `super` and device calibration data.
+
+**Warning:** Formatting userdata erases all Android user data. Back up data,
+verify the partition identity and ensure it is unmounted and unused in
+recovery before formatting it as F2FS (`mkfs.f2fs /dev/sdc75`). Use tools
+and filesystem features compatible with the target kernel. Mount the new
+filesystem, verify the rootfs archive checksum and extract it with GNU tar
+using `--numeric-owner --acls --xattrs -xzpf` into the verified mountpoint.
+Sync and unmount it before booting. See [boot image integration](docs/BOOT-IMAGE.md).
+This procedure has not been retested end to end.
+
 ## Repository layout
 
 ```text
