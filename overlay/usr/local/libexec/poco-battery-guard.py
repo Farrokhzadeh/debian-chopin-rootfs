@@ -91,7 +91,7 @@ class Hardware:
                     design=n("charge_full_design", 1, 20000000),
                     cycles=n("cycle_count", 0, 100000),
                     voltage=n("voltage_now", 0, 6000000),
-                    external=external, online=online,
+                    external=external, online=online, ac_online=ac,
                     suspend=number(read(b / "input_suspend"), 0, 1),
                     cmd=read(self.proc / "current_cmd"),
                     path=number(read(self.proc / "en_power_path"), 0, 1),
@@ -108,7 +108,7 @@ class Hardware:
     def supports_hold(self, s):
         return s["cmd"] in ("0 0", "0 1") and s["path"] in (0, 1) and s["timer"] == 1
 
-    def apply(self, mode):
+    def apply(self, mode, force=False):
         if mode == "outage":
             return  # No writes with external power absent.
         suspend = self.bat / "input_suspend"
@@ -121,16 +121,16 @@ class Hardware:
             # Immediately inhibit charging independently, as verified on Chopin.
             was_suspended = read(suspend) != "0"
             self.put(suspend, "0")
-            self.put(cmd, "0 1", force=was_suspended)
+            self.put(cmd, "0 1", force=was_suspended or force)
             if read(self.proc / "en_power_path") != "1":
                 raise OSError("External power path not enabled")
-        elif mode in ("charge", "fallback_charge"):
+        elif mode in ("charge", "fallback_charge", "recover"):
             self.put(suspend, "0")
             current_cmd = read(cmd)
             if current_cmd is not None:
                 if current_cmd not in ("0 0", "0 1"):
                     raise OSError("Unexpected current_cmd value")
-                self.put(cmd, "0 0")
+                self.put(cmd, "0 0", force=force)
         else:
             raise ValueError("Unknown control mode")
 
@@ -146,6 +146,8 @@ class Policy:
         self.last_mode = None
         self.warned = False
         self.saved = saved or {}
+        self.recovering = False
+        self.recovery_attempts = 0
 
     def decide(self, s, supported):
         c = self.c
@@ -165,18 +167,28 @@ class Policy:
             self.last_mode = "outage"
             self.bad_current = 0
             return "outage", self.critical_count >= c["failures"]
-        self.critical_count = 0
+        # A physically connected cable is not proof that it powers the system.
+        critical_unpowered = valid and cap <= c["critical"] and draining(s)
+        self.critical_count = self.critical_count + 1 if critical_unpowered else 0
         if s["external"] is None:
             self.last_mode = "fault"
             return "fault", False
         if not supported:
             self.fallback = True
+        elif self.last_mode in (None, "outage", "fault") and not self.fallback:
+            self.recovering = self.last_mode == "outage" or not power_ok(s)
+            self.recovery_attempts = 0
         if self.last_mode == "hold":
-            bad = (s["current"] is None or s["online"] != 1 or s["path"] != 1
+            bad = (s["current"] is None or not online(s) or s["path"] != 1
                    or s["cmd"] != "0 1" or abs(s["current"]) > c["hold_current_ma"] * 1000)
             self.bad_current = self.bad_current + 1 if bad else 0
             if self.bad_current >= c["failures"]:
-                self.fallback = True
+                if self.recovery_attempts >= 2 and power_ok(s):
+                    self.fallback = True
+                else:
+                    self.recovering = True
+                    self.recovery_attempts += 1
+                self.bad_current = 0
         else:
             self.bad_current = 0
         low, high = (c["fallback_low"], c["fallback_high"]) if self.fallback else (c["low"], c["high"])
@@ -193,15 +205,36 @@ class Policy:
             mode = "hold" if supported and not self.fallback and s["suspend"] == 0 and s["timer"] == 1 else "fault"
         elif self.fallback:
             mode = "fallback_hold" if self.hold else "fallback_charge"
+        elif self.recovering and cap < c["fallback_high"]:
+            # Permit normal negotiation with the stock charger protections intact.
+            # Stop the recovery charge at the existing fallback upper bound.
+            if self.last_mode == "recover" and power_ok(s):
+                self.recovering = False
+                mode = "hold" if self.hold else "charge"
+            else:
+                mode = "recover"
         else:
             mode = "hold" if self.hold else "charge"
         self.last_mode = mode
-        return mode, False
+        return mode, self.critical_count >= c["failures"] and mode in ("recover", "charge", "fallback_charge", "fault")
+
+
+def online(s):
+    return s.get("online") == 1 or s.get("ac_online") == 1
+
+
+def power_ok(s):
+    # Positive fuel-gauge current is discharge on Chopin.
+    return online(s) and s["current"] is not None and s["current"] <= 20000
+
+
+def draining(s):
+    return s["current"] is not None and s["current"] > 20000
 
 
 def safe_shutdown(hw, c):
     s = hw.snapshot()
-    return (s["external"] is False and s["capacity"] is not None
+    return ((s["external"] is False or (s["external"] is True and draining(s))) and s["capacity"] is not None
             and s["temp"] is not None and s["capacity"] <= c["critical"])
 
 
@@ -244,7 +277,7 @@ def main():
             s = hw.snapshot()
             mode, shutdown = policy.decide(s, hw.supports_hold(s))
             try:
-                hw.apply(mode)
+                hw.apply(mode, force=previous != mode)
             except (OSError, ValueError) as e:
                 LOG.error("Control failure in %s: %s", mode, e)
                 policy.fallback = True
@@ -255,30 +288,30 @@ def main():
                     LOG.error("Cannot inhibit charging: %s", failure)
             actual = hw.snapshot()
             verified = (mode == "hold" and actual["cmd"] == "0 1" and actual["path"] == 1
-                        and actual["external"] is True and actual["online"] == 1 and actual["timer"] == 1 and actual["current"] is not None
+                        and actual["external"] is True and online(actual) and actual["timer"] == 1 and actual["current"] is not None
                         and abs(actual["current"]) <= c["hold_current_ma"] * 1000)
             if previous != mode:
                 transitions += 1
                 LOG.info("Mode %s -> %s; capacity=%s temp=%s external=%s", previous, mode,
                          actual["capacity"], actual["temp"], actual["external"])
-            if actual["external"] is False and actual["capacity"] is not None and actual["capacity"] <= c["warning"]:
+            if (actual["external"] is False or (mode in ("recover", "charge", "fallback_charge", "fault") and draining(actual))) and actual["capacity"] is not None and actual["capacity"] <= c["warning"]:
                 if not policy.warned:
-                    LOG.warning("Low battery during power outage: %d%%", actual["capacity"])
+                    LOG.warning("Low battery without effective external power: %d%%", actual["capacity"])
                     policy.warned = True
             else:
                 policy.warned = False
             atomic_json(RUNTIME / "status.json", dict(version=2, updated=int(time.time()),
                         mode=mode, bypass_verified=verified, fallback=policy.fallback,
-                        thermal_inhibit=bool(policy.thermal), low=c["fallback_low"] if policy.fallback else c["low"],
+                        thermal_inhibit=bool(policy.thermal), power_delivery=power_ok(actual), low=c["fallback_low"] if policy.fallback else c["low"],
                         high=c["fallback_high"] if policy.fallback else c["high"], **actual))
             previous = mode
             if now - last_save >= 300:
                 atomic_json(stats_path, dict(seconds=seconds, transitions=transitions))
                 last_save = now
-            if actual["external"] is True:
+            if power_ok(actual):
                 shutdown_requested = False
             if shutdown and not shutdown_requested and safe_shutdown(hw, c):
-                LOG.warning("Critical battery during confirmed outage; requesting graceful shutdown")
+                LOG.warning("Critical battery without effective external power; requesting graceful shutdown")
                 result = subprocess.run(["systemctl", "poweroff"], check=False)
                 shutdown_requested = result.returncode == 0
             for _ in range(c["interval"]):

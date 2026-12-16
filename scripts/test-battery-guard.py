@@ -60,7 +60,9 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.mode(capacity=65), "hold")
         for _ in range(2):
             self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "hold")
-        self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "fallback_hold")
+        self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "recover")
+        self.assertEqual(self.mode(capacity=65, current=150000), "recover")
+        self.assertEqual(self.mode(capacity=65, current=-472000), "hold")
 
     def test_outage(self):
         for _ in range(2):
@@ -68,7 +70,25 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.p.decide(snapshot(external=False, capacity=5), True), ("outage", True))
         self.assertEqual(self.p.decide(snapshot(external=None, capacity=5), True), ("fault", False))
         self.assertEqual(self.p.decide(snapshot(external=False, capacity=None), True), ("outage", False))
-        self.assertEqual(self.p.decide(snapshot(external=True, capacity=5), True), ("charge", False))
+        self.assertEqual(self.p.decide(snapshot(external=True, capacity=5), True), ("recover", False))
+
+    def test_connected_but_unpowered(self):
+        for i in range(3):
+            mode, shutdown = self.p.decide(snapshot(capacity=5, current=125000,
+                                                     online=0, ac_online=1), True)
+            self.assertEqual(mode, "recover")
+            self.assertEqual(shutdown, i == 2)
+        self.assertEqual(self.p.decide(snapshot(capacity=5, current=-300000,
+                                                 online=0, ac_online=1), True), ("charge", False))
+
+    def test_reconnect_and_recovery_cap(self):
+        self.assertEqual(self.mode(capacity=67, cmd="0 1", current=0), "hold")
+        self.assertEqual(self.mode(capacity=67, external=False, current=125000), "outage")
+        self.assertEqual(self.mode(capacity=67, online=0, current=125000), "recover")
+        self.assertEqual(self.mode(capacity=67, online=0, current=125000), "recover")
+        self.assertEqual(self.mode(capacity=70, online=0, current=125000), "hold")
+        self.assertEqual(self.mode(capacity=69, online=0, current=125000), "recover")
+        self.assertEqual(self.mode(capacity=69, current=-200000), "hold")
 
     def test_config_and_malformed(self):
         with tempfile.TemporaryDirectory() as d:
