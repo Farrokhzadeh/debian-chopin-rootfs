@@ -61,9 +61,10 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.mode(capacity=65), "hold")
         for _ in range(2):
             self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "hold")
-        self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "recover")
-        self.assertEqual(self.mode(capacity=65, current=150000), "recover")
-        self.assertEqual(self.mode(capacity=65, current=-472000), "hold")
+        self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "hold")
+        self.assertEqual(self.mode(capacity=64, current=150000), "hold")
+        self.assertEqual(self.mode(capacity=64, current=150000), "hold")
+        self.assertEqual(self.mode(capacity=64, current=150000), "recover")
 
     def test_outage(self):
         for _ in range(2):
@@ -85,10 +86,10 @@ class PolicyTests(unittest.TestCase):
     def test_reconnect_and_recovery_cap(self):
         self.assertEqual(self.mode(capacity=67, cmd="0 1", current=0), "hold")
         self.assertEqual(self.mode(capacity=67, external=False, current=125000), "outage")
-        self.assertEqual(self.mode(capacity=67, online=0, current=125000), "recover")
-        self.assertEqual(self.mode(capacity=67, online=0, current=125000), "recover")
+        self.assertEqual(self.mode(capacity=67, online=0, current=125000), "hold")
+        self.assertEqual(self.mode(capacity=67, online=0, current=125000), "hold")
         self.assertEqual(self.mode(capacity=70, online=0, current=125000), "hold")
-        self.assertEqual(self.mode(capacity=69, online=0, current=125000), "recover")
+        self.assertEqual(self.mode(capacity=69, online=0, current=125000), "hold")
         self.assertEqual(self.mode(capacity=69, current=-200000), "hold")
 
     def test_startup_suspended_at_ceiling(self):
@@ -100,11 +101,13 @@ class PolicyTests(unittest.TestCase):
     def test_direct_charge_handover(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
-            for name in ("battery", "proc", "bq2597x-master", "bq2597x-slave"):
+            for name in ("battery", "proc", "main", "bq2597x-master", "bq2597x-slave"):
                 (p / name).mkdir()
             (p / "battery/input_suspend").write_text("0\n")
             (p / "proc/current_cmd").write_text("0 0\n")
             (p / "proc/en_power_path").write_text("0\n")
+            (p / "main/cool_mode").write_text("0\n")
+            (p / "battery/fast_charge_current").write_text("0\n")
             (p / "bq2597x-master/charging_enabled").write_text("1\n")
             (p / "bq2597x-slave/charging_enabled").write_text("0\n")
             hw = g.Hardware(p, p / "proc")
@@ -124,6 +127,21 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(writes[-1], ("current_cmd", "0 1"))
             self.assertEqual(hw.pump_active(), False)
 
+    def test_charge_leak_falls_back(self):
+        self.assertEqual(self.mode(capacity=65), "hold")
+        for _ in range(2):
+            self.assertEqual(self.mode(capacity=65, current=-108000, main_battery_current_ua=125000), "hold")
+        self.assertEqual(self.mode(capacity=65, current=-108000, main_battery_current_ua=125000), "fallback_hold")
+
+    def test_verified_hold_requires_zero_vote_and_no_charging(self):
+        s = snapshot(cmd="0 1", cool_mode=1, effective_fcc=0, pump_active=False,
+                     main_battery_current_ua=0, input_current_ua=70000)
+        self.assertTrue(g.hold_verified(s, g.DEFAULTS))
+        for change in (dict(cool_mode=0), dict(effective_fcc=1000000),
+                       dict(pump_active=True), dict(main_battery_current_ua=125000),
+                       dict(input_current_ua=0), dict(suspend=1)):
+            self.assertFalse(g.hold_verified(dict(s, **change), g.DEFAULTS))
+
     def test_config_and_malformed(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "conf"
@@ -138,6 +156,9 @@ class PolicyTests(unittest.TestCase):
             p = Path(d)
             (p / "battery").mkdir()
             (p / "proc").mkdir()
+            (p / "main").mkdir()
+            (p / "main/cool_mode").write_text("0\n")
+            (p / "battery/fast_charge_current").write_text("0\n")
             (p / "battery/input_suspend").write_text("0\n")
             (p / "proc/current_cmd").write_text("0 0\n")
             (p / "proc/en_power_path").write_text("1\n")
