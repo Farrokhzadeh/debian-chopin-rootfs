@@ -87,7 +87,8 @@ class Hardware:
                 raise OSError("Timed out waiting for charger handover")
             time.sleep(0.25)
 
-    def snapshot(self):b = self.bat
+    def snapshot(self):
+        b = self.bat
         def n(name, lo, hi):
             return number(read(b / name), lo, hi)
         present = number(read(self.sys / "usb/present"), 0, 1)
@@ -176,7 +177,8 @@ class Policy:
         self.bad_current = 0
         self.critical_count = 0
         self.last_mode = None
-        self.warned = Falseself.saved = saved or {}
+        self.warned = False
+        self.saved = saved or {}
         self.recovering = False
         self.recovery_attempts = 0
 
@@ -265,7 +267,8 @@ def draining(s):
     return s["current"] is not None and s["current"] > 20000
 
 
-def safe_shutdown(hw, c):s = hw.snapshot()
+def safe_shutdown(hw, c):
+    s = hw.snapshot()
     return ((s["external"] is False or (s["external"] is True and draining(s))) and s["capacity"] is not None
             and s["temp"] is not None and s["capacity"] <= c["critical"])
 
@@ -354,7 +357,8 @@ def main():
                 time.sleep(1)
     finally:
         atomic_json(stats_path, dict(seconds=seconds, transitions=transitions))
-        LOG.info("Battery Guard stopped; hardware state retained for handover")return 0
+        LOG.info("Battery Guard stopped; hardware state retained for handover")
+    return 0
 
 
 if __name__ == "__main__":
