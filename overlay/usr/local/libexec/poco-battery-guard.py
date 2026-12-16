@@ -105,6 +105,9 @@ class Hardware:
                     voltage=n("voltage_now", 0, 6000000),
                     external=external, online=online, ac_online=ac,
                     pump_active=self.pump_active(),
+                    cool_mode=number(read(self.sys / "main/cool_mode"), 0, 1),
+                    effective_fcc=number(read(b / "fast_charge_current"), 0, 20000000),
+                    main_battery_current_ua=number(read(self.sys / "main/current_now"), 0, 10000000),
                     input_current_ua=number(read(self.sys / "usb/input_current_now"), 0, 10000000),
                     cp_current_ma=number(read(self.sys / "usb/cp_ibus_total"), 0, 10000),
                     suspend=number(read(b / "input_suspend"), 0, 1),
@@ -121,21 +124,38 @@ class Hardware:
             raise OSError("Control readback failed: " + path.name)
 
     def supports_hold(self, s):
-        return s["cmd"] in ("0 0", "0 1") and s["path"] in (0, 1) and s["timer"] == 1
+        return (s["cmd"] in ("0 0", "0 1") and s["path"] in (0, 1) and s["timer"] == 1
+                and s["cool_mode"] in (0, 1) and s["effective_fcc"] is not None
+                and s["pump_active"] is not None)
 
     def apply(self, mode, force=False):
         if mode == "outage":
             return  # No writes with external power absent.
         suspend = self.bat / "input_suspend"
         cmd = self.proc / "current_cmd"
+        cool = self.sys / "main/cool_mode"
+        fcc = self.bat / "fast_charge_current"
         if mode in ("fallback_hold", "fault"):
             self.put(suspend, "1")
+            if read(cool) in ("0", "1"):
+                self.put(cool, "1")
+            if read(cmd) in ("0 0", "0 1"):
+                self.put(cmd, "0 1", force=True)
             return
         if mode == "hold":
             # Direct charging can leave the main path disabled even when
             # input_suspend is already zero. Ask the stock manager to stop
             # charging and exit direct mode, not the raw PMIC registers.
             path = self.proc / "en_power_path"
+            if read(cool) not in ("0", "1"):
+                raise OSError("Stock zero-current vote unavailable")
+            # cool_mode lowers the effective FCC to zero for both charging
+            # algorithms. Its setter may enable the main charger, so inhibit
+            # it again immediately. Never modify the safety timer.
+            self.put(cmd, "0 1", force=True)
+            self.put(cool, "1")
+            self.put(cmd, "0 1", force=True)
+            self.wait_for(lambda: read(fcc) == "0")
             handover = read(path) != "1" or self.pump_active() is True
             if handover:
                 LOG.info("Stopping direct charging for main power-path handover")
@@ -152,13 +172,19 @@ class Hardware:
                     raise OSError("Unsafe telemetry during power-path handover")
                 self.put(cmd, "0 1", force=True)
             self.put(suspend, "0")
-            self.put(cmd, "0 1", force=was_suspended or force or handover)
+            self.put(cmd, "0 1", force=True)
             if read(path) != "1" or self.pump_active() is True:
                 self.wait_for(lambda: read(path) == "1" and self.pump_active() is False)
+            # Direct-charge exit may have re-enabled the main charger.
+            self.put(cmd, "0 1", force=True)
             if handover:
                 LOG.info("Main power path restored; direct charging stopped")
         elif mode in ("charge", "fallback_charge", "recover"):
+            # Release only the guard's zero-current vote; other stock
+            # thermal/current votes remain effective.
             self.put(suspend, "0")
+            if read(cool) in ("0", "1"):
+                self.put(cool, "0")
             current_cmd = read(cmd)
             if current_cmd is not None:
                 if current_cmd not in ("0 0", "0 1"):
@@ -209,20 +235,29 @@ class Policy:
         if not supported:
             self.fallback = True
         elif self.last_mode in (None, "outage", "fault") and not self.fallback:
-            self.recovering = (self.last_mode == "outage" or not power_ok(s)) and not (
-                self.last_mode is None and cap is not None and cap >= c["high"] and s["cmd"] == "0 1")
+            self.recovering = (self.last_mode == "outage" or not power_ok(s)) and (
+                cap is not None and cap < c["high"])
             self.recovery_attempts = 0
         if self.last_mode == "hold":
+            charging_leak = (s.get("pump_active") is True or
+                             (s.get("main_battery_current_ua") or 0) > 0 or
+                             (s["current"] is not None and s["current"] < -c["hold_current_ma"] * 1000))
             bad = (s["current"] is None or not online(s) or s["path"] != 1
-                   or s["cmd"] != "0 1" or s.get("pump_active") is True
+                   or s["cmd"] != "0 1" or charging_leak
+                   or s.get("cool_mode", 1) != 1 or s.get("effective_fcc", 0) != 0
                    or s.get("input_current_ua") == 0 or abs(s["current"]) > c["hold_current_ma"] * 1000)
             self.bad_current = self.bad_current + 1 if bad else 0
             if self.bad_current >= c["failures"]:
-                if self.recovery_attempts >= 2 and power_ok(s):
+                if charging_leak or (self.recovery_attempts >= 2 and power_ok(s)):
+                    # Do not repeatedly charge in an attempt to repair a
+                    # failed hold. Suspend safely instead.
                     self.fallback = True
-                else:
+                    self.recovering = False
+                elif cap is not None and cap < c["high"]:
                     self.recovering = True
                     self.recovery_attempts += 1
+                else:
+                    self.recovering = False
                 self.bad_current = 0
         else:
             self.bad_current = 0
@@ -240,9 +275,8 @@ class Policy:
             mode = "hold" if supported and not self.fallback and s["suspend"] == 0 and s["timer"] == 1 and s["path"] == 1 and s.get("pump_active") is not True else "fault"
         elif self.fallback:
             mode = "fallback_hold" if self.hold else "fallback_charge"
-        elif self.recovering and cap < c["fallback_high"]:
-            # Permit normal negotiation with the stock charger protections intact.
-            # Stop the recovery charge at the existing fallback upper bound.
+        elif self.recovering and cap < c["high"]:
+            # Permit normal negotiation below the primary ceiling only.
             if self.last_mode == "recover" and power_ok(s):
                 self.recovering = False
                 mode = "hold" if self.hold else "charge"
@@ -261,6 +295,15 @@ def online(s):
 def power_ok(s):
     # Positive fuel-gauge current is discharge on Chopin.
     return online(s) and s["current"] is not None and s["current"] <= 20000
+
+
+def hold_verified(s, c):
+    return (s["cmd"] == "0 1" and s["path"] == 1 and s["external"] is True
+            and online(s) and s["timer"] == 1 and s["suspend"] == 0
+            and s.get("pump_active") is False and s.get("cool_mode") == 1
+            and s.get("effective_fcc") == 0 and s.get("main_battery_current_ua") == 0
+            and (s.get("input_current_ua") or 0) > 0
+            and s["current"] is not None and abs(s["current"]) <= c["hold_current_ma"] * 1000)
 
 
 def draining(s):
@@ -302,6 +345,7 @@ def main():
     last = time.monotonic()
     last_save = last
     shutdown_requested = False
+    verified_count = 0
     LOG.info("Battery Guard v2 started (hold %d–%d%%)", c["low"], c["high"])
     try:
         while not STOP:
@@ -322,11 +366,8 @@ def main():
                 except OSError as failure:
                     LOG.error("Cannot inhibit charging: %s", failure)
             actual = hw.snapshot()
-            verified = (mode == "hold" and actual["cmd"] == "0 1" and actual["path"] == 1
-                        and actual["external"] is True and online(actual) and actual["timer"] == 1 and actual["current"] is not None
-                        and actual["suspend"] == 0 and actual["pump_active"] is False
-                        and actual["input_current_ua"] is not None and actual["input_current_ua"] > 0
-                        and abs(actual["current"]) <= c["hold_current_ma"] * 1000)
+            verified_count = verified_count + 1 if mode == "hold" and hold_verified(actual, c) else 0
+            verified = verified_count >= c["failures"]
             if previous != mode:
                 transitions += 1
                 LOG.info("Mode %s -> %s; capacity=%s temp=%s external=%s", previous, mode,
