@@ -1,0 +1,76 @@
+#!/bin/sh
+
+EVENT=/dev/input/event1
+HAPTIC=/usr/local/libexec/haptic-periodic-aarch64
+HELD=/run/button-held
+READY=/run/button-ready
+generation=0
+
+rm -f "$HELD" "$READY"
+
+while true; do
+    set -- $(dd if="$EVENT" bs=24 count=1 2>/dev/null |
+        od -An -tu2 -j16 -N8)
+
+    type="$1"
+    code="$2"
+    value="$3"
+
+    [ "$type" = "1" ] || continue
+
+    case "$code" in
+        115|116) ;;  # Volume Up / Power
+        *) continue ;;
+    esac
+
+    case "$value" in
+        1)
+            generation=$((generation + 1))
+            token="$code:$generation"
+
+            echo "$token" > "$HELD"
+            rm -f "$READY"
+
+            (
+                sleep 2
+
+                [ "$(cat "$HELD" 2>/dev/null)" = "$token" ] ||
+                    exit 0
+
+                if [ -x "$HAPTIC" ]; then
+                    "$HAPTIC" 1 35 1 >/dev/null 2>&1 || :
+                fi
+
+                echo "$token" > "$READY"
+            ) &
+            ;;
+
+        0)
+            token="$(cat "$HELD" 2>/dev/null)"
+
+            case "$token" in
+                "$code":*) ;;
+                *) continue ;;
+            esac
+
+            rm -f "$HELD"
+
+            [ "$(cat "$READY" 2>/dev/null)" = "$token" ] ||
+                continue
+
+            rm -f "$READY"
+
+            sleep 0.5
+            sync
+
+            case "$code" in
+                115) /bin/busybox reboot -f ;;
+                116) /bin/busybox poweroff -f ;;
+            esac
+            ;;
+
+        2)
+            # Ignore key-repeat events.
+            ;;
+    esac
+done

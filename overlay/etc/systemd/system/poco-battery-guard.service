@@ -1,0 +1,12 @@
+[Unit]
+Description=POCO battery charging guard (30-70 percent)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/poco-battery-guard
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

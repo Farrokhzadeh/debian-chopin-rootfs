@@ -1,0 +1,14 @@
+[Unit]
+Description=POCO MediaTek Wi-Fi initialization
+After=local-fs.target poco-ethernet-dhcp.service
+ConditionPathExists=/etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+
+[Service]
+Type=oneshot
+ExecCondition=/bin/sh -c '! grep -qx ethernet /run/network-mode 2>/dev/null'
+ExecStart=/usr/local/sbin/poco-wifi-start
+RemainAfterExit=yes
+TimeoutStartSec=150
+
+[Install]
+WantedBy=multi-user.target

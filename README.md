@@ -1,0 +1,126 @@
+# Debian Chopin RootFS
+
+Debian 12 (Bookworm) ARM64 root filesystem builder and device integration for
+the **POCO X3 GT / Redmi Note 10 Pro 5G** (`chopin`, MediaTek MT6891/MT6893).
+
+This project builds the Debian userspace used with the
+[Chopin Docker kernel](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker).
+It is not a replacement kernel, Android ROM or universal flashable image.
+
+## What it provides
+
+- Debian 12 ARM64 minimal userspace, built with debootstrap
+- systemd, OpenSSH with public-key authentication, and USB Ethernet DHCP
+- POCO battery charging guard with 30–70% hysteresis
+- MediaTek vendor Wi-Fi integration and hardware button control
+- Bundled ARM64 vendor mapping and haptic helpers, plus a boot-image repacking wrapper
+- A single supported builder, a reviewable filesystem overlay and CI checks
+
+The original deployment used a Chopin phone and a compatible Xiaomi Android
+vendor firmware. Hardware compatibility depends on the kernel, firmware,
+partition layout and boot init. This refactor has not been boot-tested.
+
+## Quick build (Ubuntu / WSL2)
+
+Use a normal user with sudo access on a Linux filesystem, not a Windows-mounted
+drive. The builder installs its host dependencies automatically. Internet
+access to Debian and host package mirrors is required. Package versions are
+resolved from the current Debian Bookworm repositories; the output is not
+guaranteed to be bit-for-bit reproducible.
+
+```bash
+git clone https://github.com/Farrokhzadeh/debian-chopin-rootfs.git
+cd debian-chopin-rootfs
+make check
+SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_ed25519.pub" make build
+```
+
+On x86-64 the builder uses QEMU user-mode emulation. Native ARM64 is supported
+by the script without emulation. A full build requires sudo, working
+binfmt_misc on x86-64, and sufficient storage for the rootfs and archive.
+
+The builder creates a new rootfs and refuses to overwrite existing output.
+Choose a fresh directory for repeat builds. If no public key is provided,
+it uses an existing Ed25519 public key or generates a dedicated key locally.
+The provisioned `poco` user has passwordless sudo; protect its SSH key.
+
+| Environment variable | Purpose |
+|---|---|
+| `POCO_BUILD_DIR` | Output directory (default: repository `dist/`) |
+| `SSH_PUBLIC_KEY_FILE` | Public key authorized for user `poco` |
+| `WIFI_CONFIG_FILE` | Optional local wpa_supplicant configuration |
+| `WIFI_COUNTRY` | Wi-Fi regulatory country code |
+| `POCO_ASSET_DIR` | Override bundled ARM64 helpers (default: `assets/bin/`) |
+
+The builder prompts for Wi-Fi locally if interactive; an unattended build
+without a Wi-Fi config leaves Wi-Fi unconfigured.
+
+## Build outputs
+
+| Path | Purpose |
+|---|---|
+| `dist/rootfs/` | Unpacked Debian ARM64 filesystem |
+| `dist/debian12-chopin-rootfs.tar.gz` | Archive with numeric ownership, ACLs and xattrs |
+| `dist/SHA256SUMS` | Archive integrity checksum |
+
+The archive is private by design: it may contain authorized keys, host keys
+and Wi-Fi credentials. Do not distribute it as a public artifact.
+
+## Hardware assets and boot prerequisites
+
+A fresh clone includes the two original ARM64 hardware executables. Their
+SHA-256 hashes are checked at build time. A complete bootable phone image
+still requires the device-specific boot and firmware inputs below.
+
+| Component | Source / requirement |
+|---|---|
+| Kernel | [Chopin Docker kernel](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker) |
+| Debian boot init and full DTB | Known-working device-specific base boot image |
+| Vendor mapping helper | Bundled ARM64 executable; device layout must match |
+| Haptic helper | Bundled ARM64 executable |
+| Vendor modules and calibration | Stock firmware and the actual device |
+| MagiskBoot | [Upstream Magisk](https://github.com/topjohnwu/Magisk), boot repacking only |
+
+See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
+and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
+Other binary artifacts and raw device backups are not redistributed.
+The historical v2 builder and Alpine recovery tools are retained in Git
+history, not in the supported build tree.
+
+## Repository layout
+
+```text
+build.sh                 Main rootfs builder
+Makefile                 Build and validation entry points
+overlay/
+  etc/systemd/system/    Device service units
+  usr/local/sbin/        Device scripts and DHCP hooks
+scripts/
+  check.sh               Syntax and service path checks
+  repack-boot.sh          Optional boot repacking
+assets/                   Bundled helpers, checksums and provenance
+docs/                    Hardware and boot notes
+.github/workflows/       Source checks and manual build smoke test
+```
+
+## CI and validation
+
+`make check` validates shell syntax and service executable paths. GitHub
+Actions runs the same checks on pushes and pull requests. A manually
+triggered build smoke test builds a rootfs with a disposable SSH key and
+checks the expected files without publishing the provisioned image.
+
+Source checks do not replace a device boot test. The rootfs build and
+physical hardware functionality must be verified separately.
+
+## Scope and credits
+
+This is an enthusiast project, not an official Xiaomi or Debian release.
+Debian packages retain their original licenses. Thanks to the Debian,
+MediaTek/Linux and [ChopinKernels](https://github.com/ChopinKernels)
+communities, and [Magisk](https://github.com/topjohnwu/Magisk) for boot tools.
+No new license is asserted for the imported device scripts until their
+ownership and licensing are confirmed.
+
+Keep independent backups and a working recovery path. The project does not
+automatically repartition or flash a phone.

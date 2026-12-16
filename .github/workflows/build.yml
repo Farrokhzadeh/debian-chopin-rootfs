@@ -1,0 +1,20 @@
+name: Rootfs build smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: make check
+      - name: Build with disposable access key
+        run: |
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/rootfs-test-key"
+          SSH_PUBLIC_KEY_FILE="$RUNNER_TEMP/rootfs-test-key.pub" make build
+          sudo tar -tzf dist/debian12-chopin-rootfs.tar.gz > "$RUNNER_TEMP/rootfs-files"
+          grep -Fx './usr/local/sbin/poco-battery-guard' "$RUNNER_TEMP/rootfs-files"
+          grep -Fx './etc/systemd/system/poco-battery-guard.service' "$RUNNER_TEMP/rootfs-files"
+      # Do not upload provisioned images or access keys as public artifacts.

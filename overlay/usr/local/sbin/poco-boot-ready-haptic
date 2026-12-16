@@ -1,0 +1,7 @@
+#!/bin/sh
+
+HAPTIC=/usr/local/libexec/haptic-periodic-aarch64
+
+
+# Two distinct vibrations.
+"$HAPTIC" 2 35 1 >/dev/null 2>&1

@@ -1,0 +1,27 @@
+# Local build output and device-specific assets
+/dist/
+/assets/local/
+.env
+.env.*
+*history
+*.pem
+*.key
+*.pub
+id_rsa*
+id_ed25519*
+wpa_supplicant*.conf
+wpa_supplicant*.conf.*
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.img
+*.bin
+*.cpio
+*.so
+*.ko
+*.dtb
+*.log
+magiskboot
+rootfs/
+phone-backups/

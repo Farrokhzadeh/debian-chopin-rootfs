@@ -1,0 +1,13 @@
+[Unit]
+Description=POCO USB Ethernet DHCP
+After=local-fs.target
+ConditionPathExists=/run/network-mode
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/poco-ethernet-dhcp
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

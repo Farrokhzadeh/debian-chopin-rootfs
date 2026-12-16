@@ -1,0 +1,14 @@
+#!/bin/sh
+set -u
+
+[ "$(cat /run/network-mode 2>/dev/null)" = ethernet ] || exit 0
+
+while :; do
+    interface="$(cat /run/ethernet-interface 2>/dev/null)"
+    if [ -n "$interface" ] && [ -d "/sys/class/net/$interface" ]; then
+        ip link set "$interface" up 2>/dev/null || :
+        exec udhcpc -f -i "$interface" \
+            -s /usr/local/sbin/poco-udhcpc-script
+    fi
+    sleep 2
+done

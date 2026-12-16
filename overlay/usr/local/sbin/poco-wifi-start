@@ -1,0 +1,155 @@
+#!/bin/sh
+
+umask 077
+LOG=/var/log/poco-wifi-start.log
+MAPPER=/usr/local/libexec/poco-dm-vendor-a
+VENDOR_DEV=/dev/mapper/vendor_a
+VENDOR_MNT=/mnt/vendor
+NVDATA_DEV=/dev/sdc6
+NVDATA_MNT=/mnt/nvdata
+WPA_CONF=/etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+
+exec >>"$LOG" 2>&1
+
+echo "=== POCO Wi-Fi start $(date) ==="
+
+fail() {
+    echo "ERROR: $*"
+    exit 1
+}
+
+# 1) Map Android vendor_a from super.
+if [ ! -e "$VENDOR_DEV" ]; then
+    [ -x "$MAPPER" ] || fail "missing mapper helper: $MAPPER"
+    "$MAPPER" || fail "vendor_a mapping failed"
+fi
+
+# 2) Mount vendor and nvdata read-only.
+mkdir -p "$VENDOR_MNT" /vendor "$NVDATA_MNT"
+
+mountpoint -q "$VENDOR_MNT" 2>/dev/null || \
+    mount -o ro "$VENDOR_DEV" "$VENDOR_MNT" || fail "mount vendor_a failed"
+
+mountpoint -q /vendor 2>/dev/null || \
+    mount --bind "$VENDOR_MNT" /vendor || fail "bind mount /vendor failed"
+
+mountpoint -q "$NVDATA_MNT" 2>/dev/null || \
+    mount -o ro "$NVDATA_DEV" "$NVDATA_MNT" || fail "mount nvdata failed"
+
+# Avoid minute-long waits for optional firmware names.
+[ -w /sys/class/firmware/timeout ] && echo 1 > /sys/class/firmware/timeout
+
+cd /vendor/lib/modules || fail "missing /vendor/lib/modules"
+
+# If WLAN is not already present, initialize the MediaTek stack.
+if [ ! -d /sys/class/net/wlan0 ]; then
+    # 3) Base connectivity modules.
+    for m in conninfra connfem wmt_chrdev_wifi; do
+        if ! grep -q "^$m " /proc/modules 2>/dev/null; then
+            echo "Loading $m.ko"
+            insmod "$m.ko" || fail "insmod $m.ko failed"
+        fi
+    done
+
+    # 4) Create /dev/wmtWifi.
+    if [ ! -e /dev/wmtWifi ]; then
+        i=0
+        while [ ! -r /sys/class/wmtWifi/wmtWifi/dev ] && [ "$i" -lt 20 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+
+        [ -r /sys/class/wmtWifi/wmtWifi/dev ] || fail "wmtWifi device class not found"
+        DEV=$(cat /sys/class/wmtWifi/wmtWifi/dev)
+        MAJOR=${DEV%:*}
+        MINOR=${DEV#*:}
+        mknod /dev/wmtWifi c "$MAJOR" "$MINOR" || fail "mknod /dev/wmtWifi failed"
+    fi
+    chmod 600 /dev/wmtWifi
+
+    install -d -m 0700 /run/poco-wifi
+    trap 'rm -f /run/poco-wifi/WIFI.nvram /run/poco-wifi/wifi-nvram.cmd' EXIT
+    # 5) Prepare stock Wi-Fi NVRAM payload.
+    NVRAM="$NVDATA_MNT/APCFG/APRDEB/WIFI"
+    [ -r "$NVRAM" ] || fail "missing Wi-Fi NVRAM: $NVRAM"
+
+    dd if="$NVRAM" of=/run/poco-wifi/WIFI.nvram bs=6144 count=1 2>/dev/null || \
+        fail "could not read Wi-Fi NVRAM"
+    [ "$(wc -c < /run/poco-wifi/WIFI.nvram)" -eq 6144 ] || fail "unexpected Wi-Fi NVRAM size"
+
+    printf 'WR-BUF:NVRAM' > /run/poco-wifi/wifi-nvram.cmd
+    cat /run/poco-wifi/WIFI.nvram >> /run/poco-wifi/wifi-nvram.cmd
+
+    if ! grep -q '^wlan_drv_gen4m ' /proc/modules 2>/dev/null; then
+        # Start NVRAM write first; it waits for WLAN handler registration.
+        dd if=/run/poco-wifi/wifi-nvram.cmd of=/dev/wmtWifi bs=6156 count=1 \
+            >/run/poco-wifi/nvram.log 2>&1 &
+        NVRAM_PID=$!
+
+        sleep 1
+        echo "Loading wlan_drv_gen4m.ko"
+        insmod wlan_drv_gen4m.ko || fail "insmod wlan_drv_gen4m.ko failed"
+        wait "$NVRAM_PID" || fail "Wi-Fi NVRAM injection failed"
+    else
+        echo "wlan_drv_gen4m already loaded; refreshing NVRAM"
+        dd if=/run/poco-wifi/wifi-nvram.cmd of=/dev/wmtWifi bs=6156 count=1 \
+            >/run/poco-wifi/nvram.log 2>&1 || true
+    fi
+
+    # 6) Power Wi-Fi on. Some MTK builds return an error even while the
+    # asynchronous power-on continues, so do not fail solely on write status.
+    echo "Powering Wi-Fi on..."
+    if ! printf '1' > /dev/wmtWifi; then
+        echo "WARN: wmtWifi power command returned non-zero; waiting for wlan0 anyway"
+    fi
+
+    i=0
+    while [ ! -d /sys/class/net/wlan0 ] && [ "$i" -lt 90 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    [ -d /sys/class/net/wlan0 ] || fail "wlan0 did not appear"
+    echo "wlan0 appeared after ${i}s"
+else
+    echo "wlan0 already exists; skipping driver/NVRAM/power initialization"
+fi
+
+# 7) Bring interface up.
+ip link set wlan0 up || fail "could not bring wlan0 up"
+
+# 8) Associate if userspace tools/config are available.
+if command -v wpa_supplicant >/dev/null 2>&1 && [ -s "$WPA_CONF" ]; then
+    if command -v iw >/dev/null 2>&1 && iw dev wlan0 link 2>/dev/null | grep -q '^Connected to '; then
+        echo "wlan0 already associated"
+    else
+        killall wpa_supplicant 2>/dev/null || true
+        echo "Starting wpa_supplicant"
+        wpa_supplicant -B -D nl80211 -i wlan0 -c "$WPA_CONF" || \
+            fail "wpa_supplicant failed"
+
+        i=0
+        while [ "$i" -lt 30 ]; do
+            if command -v iw >/dev/null 2>&1 && iw dev wlan0 link 2>/dev/null | grep -q '^Connected to '; then
+                break
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+
+    command -v iw >/dev/null 2>&1 && iw dev wlan0 link 2>/dev/null || true
+
+    # Request DHCP only if wlan0 has no IPv4 address yet.
+    if ip -4 addr show dev wlan0 2>/dev/null | grep -q ' inet '; then
+        echo "wlan0 already has IPv4 address"
+    else
+        echo "Requesting DHCP lease"
+        udhcpc -i wlan0 -q -s /usr/local/sbin/poco-udhcpc-script || fail "DHCP failed"
+    fi
+else
+    echo "Wi-Fi radio ready; skipping association (missing wpa_supplicant or $WPA_CONF)"
+fi
+
+echo "SUCCESS"
+ip addr show wlan0 2>/dev/null || true
+ip route 2>/dev/null || true

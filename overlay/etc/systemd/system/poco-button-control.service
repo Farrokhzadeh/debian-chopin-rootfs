@@ -1,0 +1,12 @@
+[Unit]
+Description=POCO hardware button controller
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/poco-button-control
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

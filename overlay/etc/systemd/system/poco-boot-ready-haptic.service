@@ -1,0 +1,11 @@
+[Unit]
+Description=POCO boot-ready haptic notification
+After=local-fs.target
+ConditionFileIsExecutable=/usr/local/libexec/haptic-periodic-aarch64
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/poco-boot-ready-haptic
+
+[Install]
+WantedBy=multi-user.target
