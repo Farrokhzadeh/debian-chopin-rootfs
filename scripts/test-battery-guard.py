@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+root = Path(__file__).resolve().parent
+source = root / "poco-battery-guard.py"
+if not source.exists():
+    source = root.parent / "overlay/usr/local/libexec/poco-battery-guard.py"
+spec = importlib.util.spec_from_file_location("guard", source)
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+
+
+def snapshot(**kw):
+    s = dict(capacity=62, temp=320, health="Good", external=True, suspend=0,
+             cmd="0 0", path=1, timer=1, online=1, current=0)
+    s.update(kw)
+    return s
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.p = g.Policy(dict(g.DEFAULTS))
+
+    def mode(self, **kw):
+        return self.p.decide(snapshot(**kw), True)[0]
+
+    def test_hysteresis(self):
+        self.assertEqual(self.mode(capacity=59), "charge")
+        self.assertEqual(self.mode(capacity=64), "charge")
+        self.assertEqual(self.mode(capacity=65), "hold")
+        self.assertEqual(self.mode(capacity=61, cmd="0 1"), "hold")
+        self.assertEqual(self.mode(capacity=60, cmd="0 1"), "charge")
+
+    def test_startup_hardware(self):
+        self.assertEqual(self.mode(capacity=62, suspend=1, path=0), "hold")
+
+    def test_hot_cold_and_unknown(self):
+        self.assertEqual(self.mode(capacity=50, temp=400), "hold")
+        self.assertEqual(self.mode(capacity=50, temp=380, cmd="0 1"), "hold")
+        self.assertEqual(self.mode(capacity=50, temp=370, cmd="0 1"), "charge")
+        self.assertEqual(self.mode(capacity=50, temp=90), "hold")
+        self.assertEqual(self.mode(capacity=50, temp=110, cmd="0 1"), "hold")
+        self.assertEqual(self.mode(capacity=50, temp=120, cmd="0 1"), "charge")
+        self.assertEqual(self.mode(capacity=None), "hold")
+        self.assertEqual(self.mode(temp=None, suspend=1), "fault")
+        self.assertEqual(self.mode(health="Overheat", suspend=1), "fault")
+        self.assertEqual(self.mode(timer=0), "fault")
+
+    def test_fallback(self):
+        self.assertEqual(self.p.decide(snapshot(capacity=68, suspend=1), False)[0], "fallback_hold")
+        self.assertEqual(self.mode(capacity=31, suspend=1), "fallback_hold")
+        self.assertEqual(self.mode(capacity=30, suspend=1), "fallback_charge")
+        self.assertEqual(self.mode(capacity=70), "fallback_hold")
+        self.assertEqual(self.mode(capacity=20, temp=450), "fault")
+
+    def test_bad_current(self):
+        self.assertEqual(self.mode(capacity=65), "hold")
+        for _ in range(2):
+            self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "hold")
+        self.assertEqual(self.mode(capacity=65, cmd="0 1", current=150000), "fallback_hold")
+
+    def test_outage(self):
+        for _ in range(2):
+            self.assertEqual(self.p.decide(snapshot(external=False, capacity=5), True), ("outage", False))
+        self.assertEqual(self.p.decide(snapshot(external=False, capacity=5), True), ("outage", True))
+        self.assertEqual(self.p.decide(snapshot(external=None, capacity=5), True), ("fault", False))
+        self.assertEqual(self.p.decide(snapshot(external=False, capacity=None), True), ("outage", False))
+        self.assertEqual(self.p.decide(snapshot(external=True, capacity=5), True), ("charge", False))
+
+    def test_config_and_malformed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "conf"
+            p.write_text("[battery]\nlow=70\n")
+            with self.assertRaises(ValueError):
+                g.config(p)
+        self.assertIsNone(g.number("bad", 0, 100))
+        self.assertIsNone(g.number("101", 0, 100))
+
+    def test_hardware_writes_and_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "battery").mkdir()
+            (p / "proc").mkdir()
+            (p / "battery/input_suspend").write_text("0\n")
+            (p / "proc/current_cmd").write_text("0 0\n")
+            (p / "proc/en_power_path").write_text("1\n")
+            hw = g.Hardware(p, p / "proc")
+            hw.apply("hold")
+            self.assertEqual(g.read(p / "proc/current_cmd"), "0 1")
+            hw.apply("charge")
+            self.assertEqual(g.read(p / "proc/current_cmd"), "0 0")
+            (p / "proc/en_power_path").write_text("0\n")
+            with self.assertRaises(OSError):
+                hw.apply("hold")
+            hw.apply("fault")
+            self.assertEqual(g.read(p / "battery/input_suspend"), "1")
+            hw.apply("outage")
+            self.assertEqual(g.read(p / "battery/input_suspend"), "1")
+
+if __name__ == "__main__":
+    unittest.main()

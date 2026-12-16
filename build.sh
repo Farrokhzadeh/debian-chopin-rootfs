@@ -164,7 +164,7 @@ EOF
         apt-get update
     sudo chroot "$ROOTFS" /usr/bin/env DEBIAN_FRONTEND=noninteractive \
         apt-get install -y --no-install-recommends \
-            systemd-sysv dbus openssh-server sudo \
+            systemd-sysv dbus openssh-server sudo python3 \
             ca-certificates kmod iproute2 iw rfkill wireless-regdb \
             wpasupplicant udhcpc busybox-static \
             util-linux procps psmisc f2fs-tools \

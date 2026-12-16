@@ -1,5 +1,5 @@
 [Unit]
-Description=POCO battery charging guard (30-70 percent)
+Description=POCO Battery Guard v2 (power-path charging control)
 After=local-fs.target
 
 [Service]
@@ -7,6 +7,13 @@ Type=simple
 ExecStart=/usr/local/sbin/poco-battery-guard
 Restart=always
 RestartSec=5
+RuntimeDirectory=poco-battery-guard
+RuntimeDirectoryMode=0755
+StateDirectory=battery-guard
+StateDirectoryMode=0755
+UMask=0022
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=20
 
 [Install]
 WantedBy=multi-user.target

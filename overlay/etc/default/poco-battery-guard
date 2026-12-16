@@ -1,0 +1,14 @@
+[battery]
+low = 60
+high = 65
+fallback_low = 30
+fallback_high = 70
+hot = 40
+cool = 37
+cold = 10
+warm = 12
+warning = 20
+critical = 5
+interval = 30
+hold_current_ma = 100
+failures = 3

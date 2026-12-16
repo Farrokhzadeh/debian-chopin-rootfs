@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n build.sh scripts/repack-boot.sh scripts/check.sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-battery-guard.py
 sh -n boot/initramfs/init
 test -x boot/initramfs/init
 while IFS= read -r -d '' f; do

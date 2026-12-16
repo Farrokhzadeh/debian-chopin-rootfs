@@ -11,7 +11,7 @@ It is not a replacement kernel, Android ROM or universal flashable image.
 
 - Debian 12 ARM64 minimal userspace, built with debootstrap
 - systemd, OpenSSH with public-key authentication, and USB Ethernet DHCP
-- POCO battery charging guard with 30–70% hysteresis
+- POCO Battery Guard v2: 60–65% power-path hold, temperature protection and 30–70% fallback
 - MediaTek vendor Wi-Fi integration and hardware button control
 - Bundled ARM64 vendor mapping and haptic helpers, plus a boot-image repacking wrapper
 - Debian v1.1.1 init source with opt-in network rescue
@@ -122,7 +122,7 @@ docs/                    Hardware and boot notes
 
 ## CI and validation
 
-`make check` validates shell syntax and service executable paths. GitHub
+`make check` validates battery policy tests, shell syntax and service executable paths. GitHub
 Actions runs the same checks on pushes and pull requests. A manually
 triggered build smoke test builds a rootfs with a disposable SSH key and
 checks the expected files without publishing the provisioned image.
