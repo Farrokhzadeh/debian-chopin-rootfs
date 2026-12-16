@@ -1,0 +1,10 @@
+[Unit]
+Description=Check POCO haptic events periodically
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=10s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

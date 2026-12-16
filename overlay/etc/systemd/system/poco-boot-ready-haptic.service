@@ -1,11 +1,12 @@
 [Unit]
 Description=POCO boot-ready haptic notification
-After=local-fs.target
-ConditionFileIsExecutable=/usr/local/libexec/haptic-periodic-aarch64
+After=local-fs.target poco-wifi.service
+ConditionFileIsExecutable=/usr/local/sbin/poco-haptic
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/poco-boot-ready-haptic
+ExecStart=-/usr/local/sbin/poco-boot-ready-haptic
+TimeoutStartSec=5
 
 [Install]
 WantedBy=multi-user.target

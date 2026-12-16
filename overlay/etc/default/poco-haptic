@@ -1,0 +1,11 @@
+[events]
+boot = yes
+shutdown = yes
+reboot = yes
+charger-connected = yes
+charger-lost = yes
+bypass = no
+low-battery = yes
+critical = yes
+wifi-restored = no
+button = no

@@ -1,7 +1,7 @@
 #!/bin/sh
 
 EVENT=/dev/input/event1
-HAPTIC=/usr/local/libexec/haptic-periodic-aarch64
+HAPTIC=/usr/local/sbin/poco-haptic
 HELD=/run/button-held
 READY=/run/button-ready
 generation=0
@@ -28,6 +28,9 @@ while true; do
             generation=$((generation + 1))
             token="$code:$generation"
 
+            if [ "$code" = 116 ]; then
+                "$HAPTIC" button >/dev/null 2>&1 &
+            fi
             echo "$token" > "$HELD"
             rm -f "$READY"
 
@@ -36,10 +39,6 @@ while true; do
 
                 [ "$(cat "$HELD" 2>/dev/null)" = "$token" ] ||
                     exit 0
-
-                if [ -x "$HAPTIC" ]; then
-                    "$HAPTIC" 1 35 1 >/dev/null 2>&1 || :
-                fi
 
                 echo "$token" > "$READY"
             ) &
@@ -64,8 +63,8 @@ while true; do
             sync
 
             case "$code" in
-                115) /bin/busybox reboot -f ;;
-                116) /bin/busybox poweroff -f ;;
+                115) /bin/systemctl reboot ;;
+                116) /bin/systemctl poweroff ;;
             esac
             ;;
 

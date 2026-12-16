@@ -317,7 +317,10 @@ enable_services_and_pack() {
         poco-wifi.service \
         poco-battery-guard.service \
         poco-button-control.service \
-        poco-boot-ready-haptic.service >/dev/null
+        poco-boot-ready-haptic.service \
+        poco-haptic-monitor.timer \
+        poco-haptic-shutdown@poweroff.service \
+        poco-haptic-shutdown@reboot.service >/dev/null
 
     sudo rm -f "$ROOTFS/usr/sbin/policy-rc.d"
     sudo truncate -s 0 "$ROOTFS/etc/machine-id"

@@ -1,0 +1,8 @@
+[Unit]
+Description=POCO battery and Wi-Fi haptic event monitor
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/local/sbin/poco-haptic monitor
+TimeoutStartSec=8
