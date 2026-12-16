@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n build.sh scripts/repack-boot.sh scripts/check.sh
+sh -n boot/initramfs/init
+test -x boot/initramfs/init
 while IFS= read -r -d '' f; do
     sh -n "$f"
 done < <(find overlay/usr/local/sbin -type f -print0)

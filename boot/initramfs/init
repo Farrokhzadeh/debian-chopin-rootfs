@@ -1,0 +1,309 @@
+#!/bin/sh
+# poco-debian-init v1.1.1
+#
+# Ramdisk /init for POCO X3 Debian 12.
+#
+# Behavior:
+#   - mount Debian 12 root from /dev/sdc75 (F2FS);
+#   - wait briefly for a USB Ethernet adapter;
+#   - use Ethernet when present, otherwise create RNDIS;
+#   - preserve the initramfs tmpfs /dev + BusyBox mdev model;
+#   - switch_root to Debian/systemd;
+#   - offer first-boot Telnet only with an explicit enable marker;
+#   - offer initramfs rescue Telnet only with explicit boot parameter.
+# Public integration: v1.1.1 with opt-in rescue networking.
+
+readonly BOOT_INIT_VERSION='1.1.1'
+
+readonly USB_VID='0x18d1'
+readonly USB_PID='0xa4a1'
+readonly USB_MANUFACTURER='Google'
+readonly USB_PRODUCT='Pixel'
+readonly USB_SERIALNUMBER='deadbeef'
+readonly USB_CONTROLLER='musb-hdrc'
+readonly ETHERNET_WAIT_SECONDS='8'
+
+readonly RNDIS_IP='10.200.0.1'
+readonly RNDIS_DHCP_IP_START='10.200.0.2'
+readonly RNDIS_DHCP_IP_END='10.200.0.254'
+
+readonly ROOT_DEV='/dev/sdc75'
+readonly ROOT_MOUNTPOINT='/mnt/root'
+readonly ROOT_FS='f2fs'
+readonly ROOT_MOUNT_FLAGS='rw,noatime'
+
+log_i() { echo "[*] $*" >&2; }
+log_e() { echo "[!] $*" >&2; }
+
+mount_vfs() {
+    mount -t sysfs -o nodev,noexec,nosuid none /sys
+    mount -t proc -o nodev,noexec,nosuid none /proc
+
+    mount -t tmpfs -o noexec,nosuid,mode=0755 none /dev
+    mdev -s
+    mkdir -p /dev/pts
+    mount -t devpts -o noexec,nosuid,gid=5,mode=0620 none /dev/pts
+    echo /sbin/mdev > /proc/sys/kernel/hotplug
+
+    mount -t configfs -o noexec,nosuid none /sys/kernel/config
+
+    mkdir -p /run
+    mount -t tmpfs -o nodev,nosuid,mode=0755 none /run
+}
+
+wait_for_root() {
+    count=0
+    while [ ! -b "$ROOT_DEV" ] && [ "$count" -lt 20 ]; do
+        mdev -s
+        sleep 1
+        count=$((count + 1))
+    done
+    [ -b "$ROOT_DEV" ]
+}
+
+mount_root() {
+    mkdir -p "$ROOT_MOUNTPOINT"
+    mount -t "$ROOT_FS" -o "$ROOT_MOUNT_FLAGS" \
+        "$ROOT_DEV" "$ROOT_MOUNTPOINT"
+}
+
+find_usb_ethernet() {
+    for path in /sys/class/net/*; do
+        [ -e "$path" ] || continue
+        iface="${path##*/}"
+
+        case "$iface" in
+            lo|rndis*) continue ;;
+        esac
+
+        devpath="$(readlink -f "$path/device" 2>/dev/null || true)"
+        case "$devpath" in
+            *usb*)
+                echo "$iface"
+                return 0
+                ;;
+        esac
+    done
+
+    return 1
+}
+
+wait_for_usb_ethernet() {
+    count=0
+    while [ "$count" -lt "$ETHERNET_WAIT_SECONDS" ]; do
+        mdev -s 2>/dev/null || :
+
+        iface="$(find_usb_ethernet 2>/dev/null || true)"
+        if [ -n "$iface" ]; then
+            echo ethernet > /run/network-mode
+            echo "$iface" > /run/ethernet-interface
+            log_i "USB Ethernet detected: $iface"
+            return 0
+        fi
+
+        sleep 1
+        count=$((count + 1))
+    done
+
+    return 1
+}
+
+create_rndis_gadget() {
+    gadget="$1"
+    base="/sys/kernel/config/usb_gadget/$gadget"
+
+    [ -d /sys/kernel/config/usb_gadget ] || return 1
+
+    mkdir -p "$base"
+    echo "$USB_VID" > "$base/idVendor"
+    echo "$USB_PID" > "$base/idProduct"
+
+    mkdir -p "$base/strings/0x409"
+    echo "$USB_SERIALNUMBER" > "$base/strings/0x409/serialnumber"
+    echo "$USB_MANUFACTURER" > "$base/strings/0x409/manufacturer"
+    echo "$USB_PRODUCT" > "$base/strings/0x409/product"
+
+    mkdir -p "$base/functions/rndis.usb0"
+    mkdir -p "$base/configs/b.1/strings/0x409"
+    echo rndis > "$base/configs/b.1/strings/0x409/configuration"
+
+    [ -e "$base/configs/b.1/rndis.usb0" ] ||
+        ln -s "$base/functions/rndis.usb0" "$base/configs/b.1/rndis.usb0"
+
+    echo "$USB_CONTROLLER" > "$base/UDC"
+    cat "$base/configs/b.1/rndis.usb0/ifname"
+}
+
+configure_rndis_if() {
+    ifname="$1"
+
+    ip addr flush dev "$ifname" 2>/dev/null || :
+    ip addr add "$RNDIS_IP/24" dev "$ifname"
+    ip link set "$ifname" up
+
+    mkdir -p /var/lib /var/run
+    : > /var/lib/udhcpd.leases
+
+    cat > /etc/udhcpd.conf <<EOF
+interface $ifname
+start $RNDIS_DHCP_IP_START
+end $RNDIS_DHCP_IP_END
+opt subnet 255.255.255.0
+lease_file /var/lib/udhcpd.leases
+pidfile /var/run/udhcpd.pid
+EOF
+
+    udhcpd /etc/udhcpd.conf
+}
+
+
+prepare_debian_first_boot() {
+    # Keep using the initramfs BusyBox for mdev after switch_root.  This phone's
+    # kernel has no devtmpfs, so udev cannot own /dev in the normal Debian way.
+    mkdir -p "$ROOT_MOUNTPOINT/usr/local/sbin" \
+             "$ROOT_MOUNTPOINT/etc/systemd/system/sysinit.target.wants"
+
+    cp /bin/busybox "$ROOT_MOUNTPOINT/usr/local/sbin/busybox-initramfs" || return 1
+    chmod 0755 "$ROOT_MOUNTPOINT/usr/local/sbin/busybox-initramfs"
+
+    chroot "$ROOT_MOUNTPOINT" /usr/local/sbin/busybox-initramfs --list 2>/dev/null |
+        grep -qx mdev || return 1
+    chroot "$ROOT_MOUNTPOINT" /usr/local/sbin/busybox-initramfs --list 2>/dev/null |
+        grep -qx telnetd || return 1
+
+    # /proc/sys/kernel/hotplug was set to /sbin/mdev in the initramfs.  Keep
+    # that path valid after switch_root so newly appearing device nodes can
+    # still be created on the inherited tmpfs /dev.
+    ln -sf /usr/local/sbin/busybox-initramfs "$ROOT_MOUNTPOINT/sbin/mdev"
+
+    # systemd-udevd requires devtmpfs, which this Android kernel does not
+    # provide.  Mask udev and keep BusyBox mdev as the device-node manager.
+    for unit in \
+        systemd-udevd.service \
+        systemd-udevd-control.socket \
+        systemd-udevd-kernel.socket \
+        systemd-udev-trigger.service \
+        systemd-udev-settle.service
+    do
+        ln -sf /dev/null "$ROOT_MOUNTPOINT/etc/systemd/system/$unit"
+    done
+
+    # Temporary first-boot recovery path.  This is intentionally an
+    # unauthenticated root shell and should be disabled once SSH works.
+    cat > "$ROOT_MOUNTPOINT/etc/systemd/system/poco-rescue-telnet.service" <<'TELNET_UNIT'
+[Unit]
+Description=POCO temporary first-boot rescue Telnet
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/etc/poco-enable-rescue-telnet
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/busybox-initramfs telnetd -F -p 23 -l /bin/sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=sysinit.target
+TELNET_UNIT
+
+    ln -sf ../poco-rescue-telnet.service \
+        "$ROOT_MOUNTPOINT/etc/systemd/system/sysinit.target.wants/poco-rescue-telnet.service"
+
+    # Rescue is opt-in. The disable marker always takes precedence.
+    if [ -e "$ROOT_MOUNTPOINT/etc/poco-disable-rescue-telnet" ]; then
+        rm -f "$ROOT_MOUNTPOINT/etc/poco-enable-rescue-telnet"
+    fi
+
+    printf '%s\n' "$BOOT_INIT_VERSION" \
+        > "$ROOT_MOUNTPOINT/etc/poco-boot-init-version"
+}
+
+boot_debian() {
+    [ ! -e "$ROOT_MOUNTPOINT/force-rescue" ] || {
+        log_i "force-rescue marker found"
+        return 1
+    }
+
+    # /sbin/init is an absolute symlink inside Debian
+    # (/sbin/init -> /lib/systemd/systemd). Testing it directly from the
+    # initramfs would resolve /lib against the initramfs and falsely report
+    # it as missing. Validate it from inside the mounted Debian root instead.
+    chroot "$ROOT_MOUNTPOINT" /bin/sh -c '[ -x /sbin/init ]' || {
+        log_e "Debian /sbin/init is missing or not executable"
+        return 1
+    }
+
+    prepare_debian_first_boot || {
+        log_e "Failed to prepare Debian first-boot environment"
+        return 1
+    }
+
+    mkdir -p \
+        "$ROOT_MOUNTPOINT/dev" \
+        "$ROOT_MOUNTPOINT/proc" \
+        "$ROOT_MOUNTPOINT/sys" \
+        "$ROOT_MOUNTPOINT/run"
+
+    mount -o move /dev "$ROOT_MOUNTPOINT/dev" || return 1
+    mount -o move /sys "$ROOT_MOUNTPOINT/sys" || return 1
+    mount -o move /proc "$ROOT_MOUNTPOINT/proc" || return 1
+    mount -o move /run "$ROOT_MOUNTPOINT/run" || return 1
+
+    log_i "Switching root to Debian on $ROOT_DEV"
+    exec switch_root "$ROOT_MOUNTPOINT" /sbin/init
+}
+
+start_rescue() {
+    log_e "Debian boot failed; entering initramfs rescue"
+
+    # Never expose an unauthenticated root shell by default.
+    # Only an explicit kernel command-line flag enables network rescue.
+    case " $(cat /proc/cmdline 2>/dev/null) " in
+        *" poco.rescue_telnet=1 "*) ;;
+        *) log_e "Network rescue disabled; reboot via hardware or bootloader"; sleep INFINITY; return 1 ;;
+    esac
+
+    iface="$(find_usb_ethernet 2>/dev/null || true)"
+    if [ -n "$iface" ]; then
+        ip link set "$iface" up 2>/dev/null || :
+        udhcpc -i "$iface" -q -b 2>/dev/null || :
+    else
+        ifname="$(create_rndis_gadget g1 2>/dev/null || true)"
+        [ -n "$ifname" ] && configure_rndis_if "$ifname" 2>/dev/null || :
+    fi
+
+    telnetd -l /bin/sh 2>/dev/null || :
+    sleep INFINITY
+}
+
+main() {
+    mount_vfs
+    printf '%s\n' "$BOOT_INIT_VERSION" > /run/poco-boot-init-version
+
+    if ! wait_for_root || ! mount_root; then
+        log_e "Failed to mount $ROOT_DEV"
+        start_rescue
+    fi
+
+    if wait_for_usb_ethernet; then
+        log_i "Using USB Ethernet; RNDIS will not be created"
+    else
+        log_i "No USB Ethernet detected; creating RNDIS"
+        ifname="$(create_rndis_gadget g1 2>/dev/null || true)"
+        if [ -n "$ifname" ]; then
+            echo rndis > /run/network-mode
+            echo "$ifname" > /run/rndis-interface
+            configure_rndis_if "$ifname" ||
+                log_e "RNDIS configuration failed; continuing to Debian"
+        else
+            echo none > /run/network-mode
+            log_e "RNDIS unavailable; continuing to Debian"
+        fi
+    fi
+
+    boot_debian > "$ROOT_MOUNTPOINT/boot.log" 2>&1
+    start_rescue
+}
+
+main "$@"

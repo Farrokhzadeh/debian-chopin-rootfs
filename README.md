@@ -14,6 +14,7 @@ It is not a replacement kernel, Android ROM or universal flashable image.
 - POCO battery charging guard with 30–70% hysteresis
 - MediaTek vendor Wi-Fi integration and hardware button control
 - Bundled ARM64 vendor mapping and haptic helpers, plus a boot-image repacking wrapper
+- Debian v1.1.1 init source with opt-in network rescue
 - A single supported builder, a reviewable filesystem overlay and CI checks
 
 The original deployment used a Chopin phone and a compatible Xiaomi Android
@@ -75,7 +76,8 @@ still requires the device-specific boot and firmware inputs below.
 | Component | Source / requirement |
 |---|---|
 | Kernel | [Chopin Docker kernel](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker) |
-| Debian boot init and full DTB | Known-working device-specific base boot image |
+| Debian boot init | Included: `boot/initramfs/init` (v1.1.1, opt-in rescue) |
+| Full DTB, BusyBox ramdisk and boot header | Known-working device-specific base boot image |
 | Vendor mapping helper | Bundled ARM64 executable; device layout must match |
 | Haptic helper | Bundled ARM64 executable |
 | Vendor modules and calibration | Stock firmware and the actual device |
@@ -84,14 +86,13 @@ still requires the device-specific boot and firmware inputs below.
 See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
 and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
 Other binary artifacts and raw device backups are not redistributed.
-The historical v2 builder and Alpine recovery tools are retained in Git
-history, not in the supported build tree.
 
 ## Repository layout
 
 ```text
 build.sh                 Main rootfs builder
 Makefile                 Build and validation entry points
+boot/initramfs/init      Debian v1.1.1 boot init source
 overlay/
   etc/systemd/system/    Device service units
   usr/local/sbin/        Device scripts and DHCP hooks
