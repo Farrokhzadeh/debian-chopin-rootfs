@@ -75,8 +75,19 @@ class Hardware:
         self.sys, self.proc = sys, proc
         self.bat = sys / "battery"
 
-    def snapshot(self):
-        b = self.bat
+    def pump_active(self):
+        states = [number(read(self.sys / p / "charging_enabled"), 0, 1)
+                  for p in ("bq2597x-master", "bq2597x-slave")]
+        return True if 1 in states else False if states == [0, 0] else None
+
+    def wait_for(self, condition, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            if STOP or time.monotonic() >= deadline:
+                raise OSError("Timed out waiting for charger handover")
+            time.sleep(0.25)
+
+    def snapshot(self):b = self.bat
         def n(name, lo, hi):
             return number(read(b / name), lo, hi)
         present = number(read(self.sys / "usb/present"), 0, 1)
@@ -92,6 +103,9 @@ class Hardware:
                     cycles=n("cycle_count", 0, 100000),
                     voltage=n("voltage_now", 0, 6000000),
                     external=external, online=online, ac_online=ac,
+                    pump_active=self.pump_active(),
+                    input_current_ua=number(read(self.sys / "usb/input_current_now"), 0, 10000000),
+                    cp_current_ma=number(read(self.sys / "usb/cp_ibus_total"), 0, 10000),
                     suspend=number(read(b / "input_suspend"), 0, 1),
                     cmd=read(self.proc / "current_cmd"),
                     path=number(read(self.proc / "en_power_path"), 0, 1),
@@ -117,13 +131,31 @@ class Hardware:
             self.put(suspend, "1")
             return
         if mode == "hold":
-            # input_suspend=0 restores the path and may briefly enable charging.
-            # Immediately inhibit charging independently, as verified on Chopin.
+            # Direct charging can leave the main path disabled even when
+            # input_suspend is already zero. Ask the stock manager to stop
+            # charging and exit direct mode, not the raw PMIC registers.
+            path = self.proc / "en_power_path"
+            handover = read(path) != "1" or self.pump_active() is True
+            if handover:
+                LOG.info("Stopping direct charging for main power-path handover")
+                self.put(cmd, "0 1", force=True)
+                self.put(suspend, "1")
+                self.wait_for(lambda: self.pump_active() is False)
             was_suspended = read(suspend) != "0"
+            if was_suspended:
+                # Never restore input on invalid or unsafe telemetry.
+                s = self.snapshot()
+                c = config()
+                if (s["external"] is not True or s["health"] != "Good" or s["timer"] != 1
+                        or s["temp"] is None or not c["warm"] * 10 <= s["temp"] <= c["cool"] * 10):
+                    raise OSError("Unsafe telemetry during power-path handover")
+                self.put(cmd, "0 1", force=True)
             self.put(suspend, "0")
-            self.put(cmd, "0 1", force=was_suspended or force)
-            if read(self.proc / "en_power_path") != "1":
-                raise OSError("External power path not enabled")
+            self.put(cmd, "0 1", force=was_suspended or force or handover)
+            if read(path) != "1" or self.pump_active() is True:
+                self.wait_for(lambda: read(path) == "1" and self.pump_active() is False)
+            if handover:
+                LOG.info("Main power path restored; direct charging stopped")
         elif mode in ("charge", "fallback_charge", "recover"):
             self.put(suspend, "0")
             current_cmd = read(cmd)
@@ -144,8 +176,7 @@ class Policy:
         self.bad_current = 0
         self.critical_count = 0
         self.last_mode = None
-        self.warned = False
-        self.saved = saved or {}
+        self.warned = Falseself.saved = saved or {}
         self.recovering = False
         self.recovery_attempts = 0
 
@@ -176,11 +207,13 @@ class Policy:
         if not supported:
             self.fallback = True
         elif self.last_mode in (None, "outage", "fault") and not self.fallback:
-            self.recovering = self.last_mode == "outage" or not power_ok(s)
+            self.recovering = (self.last_mode == "outage" or not power_ok(s)) and not (
+                self.last_mode is None and cap is not None and cap >= c["high"] and s["cmd"] == "0 1")
             self.recovery_attempts = 0
         if self.last_mode == "hold":
             bad = (s["current"] is None or not online(s) or s["path"] != 1
-                   or s["cmd"] != "0 1" or abs(s["current"]) > c["hold_current_ma"] * 1000)
+                   or s["cmd"] != "0 1" or s.get("pump_active") is True
+                   or s.get("input_current_ua") == 0 or abs(s["current"]) > c["hold_current_ma"] * 1000)
             self.bad_current = self.bad_current + 1 if bad else 0
             if self.bad_current >= c["failures"]:
                 if self.recovery_attempts >= 2 and power_ok(s):
@@ -202,7 +235,7 @@ class Policy:
         if not safe:
             # Do not re-enable the path from input suspend when charging
             # is unsafe: the hardware may briefly start charging.
-            mode = "hold" if supported and not self.fallback and s["suspend"] == 0 and s["timer"] == 1 else "fault"
+            mode = "hold" if supported and not self.fallback and s["suspend"] == 0 and s["timer"] == 1 and s["path"] == 1 and s.get("pump_active") is not True else "fault"
         elif self.fallback:
             mode = "fallback_hold" if self.hold else "fallback_charge"
         elif self.recovering and cap < c["fallback_high"]:
@@ -232,8 +265,7 @@ def draining(s):
     return s["current"] is not None and s["current"] > 20000
 
 
-def safe_shutdown(hw, c):
-    s = hw.snapshot()
+def safe_shutdown(hw, c):s = hw.snapshot()
     return ((s["external"] is False or (s["external"] is True and draining(s))) and s["capacity"] is not None
             and s["temp"] is not None and s["capacity"] <= c["critical"])
 
@@ -289,6 +321,8 @@ def main():
             actual = hw.snapshot()
             verified = (mode == "hold" and actual["cmd"] == "0 1" and actual["path"] == 1
                         and actual["external"] is True and online(actual) and actual["timer"] == 1 and actual["current"] is not None
+                        and actual["suspend"] == 0 and actual["pump_active"] is False
+                        and actual["input_current_ua"] is not None and actual["input_current_ua"] > 0
                         and abs(actual["current"]) <= c["hold_current_ma"] * 1000)
             if previous != mode:
                 transitions += 1
@@ -320,8 +354,7 @@ def main():
                 time.sleep(1)
     finally:
         atomic_json(stats_path, dict(seconds=seconds, transitions=transitions))
-        LOG.info("Battery Guard stopped; hardware state retained for handover")
-    return 0
+        LOG.info("Battery Guard stopped; hardware state retained for handover")return 0
 
 
 if __name__ == "__main__":

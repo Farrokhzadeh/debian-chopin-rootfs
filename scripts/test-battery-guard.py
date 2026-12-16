@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 root = Path(__file__).resolve().parent
 source = root / "poco-battery-guard.py"
@@ -90,6 +91,39 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.mode(capacity=69, online=0, current=125000), "recover")
         self.assertEqual(self.mode(capacity=69, current=-200000), "hold")
 
+    def test_startup_suspended_at_ceiling(self):
+        self.assertEqual(self.mode(capacity=65, cmd="0 1", suspend=1, online=0), "hold")
+
+    def test_hot_direct_charging_uses_fault(self):
+        self.assertEqual(self.mode(capacity=65, temp=400, path=0, pump_active=True), "fault")
+
+    def test_direct_charge_handover(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            for name in ("battery", "proc", "bq2597x-master", "bq2597x-slave"):
+                (p / name).mkdir()
+            (p / "battery/input_suspend").write_text("0\n")
+            (p / "proc/current_cmd").write_text("0 0\n")
+            (p / "proc/en_power_path").write_text("0\n")
+            (p / "bq2597x-master/charging_enabled").write_text("1\n")
+            (p / "bq2597x-slave/charging_enabled").write_text("0\n")
+            hw = g.Hardware(p, p / "proc")
+            original_put = hw.put
+            writes = []
+            def put(path, value, force=False):
+                writes.append((path.name, value))
+                original_put(path, value, force)
+                if path.name == "input_suspend" and value == "1":
+                    (p / "bq2597x-master/charging_enabled").write_text("0\n")
+                if path.name == "input_suspend" and value == "0":
+                    (p / "proc/en_power_path").write_text("1\n")
+            with patch.object(hw, "put", side_effect=put), patch.object(hw, "snapshot", return_value=snapshot()), patch.object(g, "config", return_value=dict(g.DEFAULTS)):
+                hw.apply("hold")
+            self.assertIn(("input_suspend", "1"), writes)
+            self.assertIn(("input_suspend", "0"), writes)
+            self.assertEqual(writes[-1], ("current_cmd", "0 1"))
+            self.assertEqual(hw.pump_active(), False)
+
     def test_config_and_malformed(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "conf"
@@ -113,8 +147,9 @@ class PolicyTests(unittest.TestCase):
             hw.apply("charge")
             self.assertEqual(g.read(p / "proc/current_cmd"), "0 0")
             (p / "proc/en_power_path").write_text("0\n")
-            with self.assertRaises(OSError):
-                hw.apply("hold")
+            with patch.object(hw, "wait_for", side_effect=OSError("handover timeout")):
+                with self.assertRaises(OSError):
+                    hw.apply("hold")
             hw.apply("fault")
             self.assertEqual(g.read(p / "battery/input_suspend"), "1")
             hw.apply("outage")
