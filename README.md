@@ -117,15 +117,13 @@ scripts/
   repack-boot.sh          Optional boot repacking
 assets/                   Bundled helpers, checksums and provenance
 docs/                    Hardware and boot notes
-.github/workflows/       Source checks and manual build smoke test
 ```
 
-## CI and validation
+## Local validation
 
-`make check` validates battery policy tests, shell syntax and service executable paths. GitHub
-Actions runs the same checks on pushes and pull requests. A manually
-triggered build smoke test builds a rootfs with a disposable SSH key and
-checks the expected files without publishing the provisioned image.
+Run `make check` locally to validate battery and haptic tests, script syntax,
+service executable paths and bundled binary checksums. Run `make build` to
+build the rootfs. No GitHub Actions workflows are configured.
 
 Source checks do not replace a device boot test. The rootfs build and
 physical hardware functionality must be verified separately.
