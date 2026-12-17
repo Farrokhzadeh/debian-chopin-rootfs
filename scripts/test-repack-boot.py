@@ -2,6 +2,8 @@
 """Synthetic Android v2 images; no device or credentials required."""
 import gzip
 import hashlib
+import os
+import sys
 from pathlib import Path
 import struct
 import subprocess
@@ -70,6 +72,34 @@ def inspect(data):
     return parts, pos
 
 
+MOCK_ENGINE = r'''import hashlib, os, struct, sys
+from pathlib import Path
+assert "PATCHVBMETAFLAG" not in os.environ
+assert sys.argv[2] == "-n"
+base = Path(sys.argv[3]).read_bytes()
+h = bytearray(base[:2048])
+page = struct.unpack_from("<I", h, 36)[0]
+fields = (8, 16, 24, 1632, 1648)
+names = ("kernel", "ramdisk.cpio", "second", "recovery_dtbo", "dtb")
+def pad(p): return p + bytes(-len(p) % page)
+if sys.argv[1] == "unpack":
+    pos = page
+    for off, name in zip(fields, names):
+        size = struct.unpack_from("<I", h, off)[0]
+        if size: Path(name).write_bytes(base[pos:pos+size])
+        pos += len(pad(base[pos:pos+size]))
+    assert pos == len(base)
+elif sys.argv[1] == "repack":
+    parts = [Path(name).read_bytes() if Path(name).exists() else b"" for name in names]
+    if os.environ.get("FAKE_CORRUPT") == "1": parts[1] += b"bad"
+    for off, p in zip(fields, parts): struct.pack_into("<I", h, off, len(p))
+    if parts[3]: struct.pack_into("<Q", h, 1636, page + sum(len(pad(p)) for p in parts[:3]))
+    h[576:608] = hashlib.sha1(b"".join(p + struct.pack("<I", len(p)) for p in parts)).digest().ljust(32, b"\0")
+    Path(sys.argv[4]).write_bytes(bytes(h) + b"".join(map(pad, parts)))
+else: raise SystemExit(2)
+'''
+
+
 class BootPackerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -79,9 +109,15 @@ class BootPackerTests(unittest.TestCase):
         self.raw = image(bytes(range(256)) * 30)
         self.kernel.write_bytes(self.raw)
 
+        # A fake executable tests the wrapper protocol and rejection paths.
+        # It is not a substitute for an integration test with real MagiskBoot.
+        self.engine = self.dir / "magiskboot"
+        self.engine.write_text("#!" + sys.executable + "\n" + MOCK_ENGINE)
+        self.engine.chmod(0o700)
+
     def run_packer(self, base, *flags, ok=True):
         self.base.write_bytes(base)
-        p = subprocess.run(["bash", str(SCRIPT), *flags, str(self.kernel), str(self.base), str(self.out)], capture_output=True, text=True)
+        p = subprocess.run(["bash", str(SCRIPT), "--magiskboot", str(self.engine), *flags, str(self.kernel), str(self.base), str(self.out)], capture_output=True, text=True)
         self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
         self.assertEqual(self.base.read_bytes(), base)
         return p
@@ -181,6 +217,17 @@ class BootPackerTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
         self.run_packer(base, "--unsigned")
         self.assertEqual(inspect(self.out.read_bytes())[0][1:], original[1:])
+
+    def test_engine_failure_refused(self):
+        self.engine.write_text("#!/bin/sh\nexit 1\n")
+        self.run_packer(fixture()[0], ok=False)
+        self.assertFalse(self.out.exists())
+
+    def test_engine_ramdisk_change_refused(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"FAKE_CORRUPT": "1", "PATCHVBMETAFLAG": "true"}):
+            self.run_packer(fixture()[0], ok=False)
+        self.assertFalse(self.out.exists())
 
     def test_truncated_input(self):
         self.run_packer(fixture()[0][:-PAGE], ok=False)
