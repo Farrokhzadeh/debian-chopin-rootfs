@@ -14,7 +14,7 @@ It is not a replacement kernel, Android ROM or universal flashable image.
 - POCO Battery Guard v2: 60–65% power-path hold, temperature protection and 30–70% fallback
 - MediaTek vendor Wi-Fi integration, persistent DHCP supervision and hardware button control
 - Wi-Fi diagnostics and staged WPA2 profile management (see [network supervision](docs/NETWORK.md))
-- Bundled ARM64 vendor mapping and haptic helpers, plus a standalone kernel-only boot-image packer
+- Bundled ARM64 vendor mapping and haptic helpers, plus a MagiskBoot-based kernel-only boot-image packer
 - Debian v1.1.1 init source with opt-in network rescue
 - A single supported builder, a reviewable filesystem overlay and local automated checks
 
@@ -86,7 +86,7 @@ still requires the device-specific boot and firmware inputs below.
 | Vendor mapping helper | Bundled ARM64 executable; device layout must match |
 | Haptic helper | Bundled ARM64 executable |
 | Vendor modules and calibration | Stock firmware and the actual device |
-| Kernel-only boot packer | Bash and Python 3; Android boot header v2 |
+| Kernel-only boot packer | Bash, Python 3 and host-compatible [MagiskBoot](https://github.com/topjohnwu/Magisk); Android boot header v2 |
 
 See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
 and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
@@ -102,8 +102,11 @@ Use a known-working Android boot header v2 image from your own device.
 ./scripts/repack-boot.sh Image.gz boot-original.img boot-new.img
 ```
 
-The packer uses Bash and Python 3 only. MagiskBoot, QEMU, sudo and a rootfs
-build are not required for packing. It replaces the kernel while preserving
+The wrapper uses Bash, Python 3 and the upstream MagiskBoot executable.
+Install a trusted host-compatible MagiskBoot on PATH, or supply it with
+`--magiskboot /path/to/magiskboot` (or `MAGISKBOOT`). A Linux x86-64 build
+can run in WSL2; a compatible ARM64 build can run on ARM64 Linux. No Magisk
+app installation, sudo or rootfs build is required. It replaces the kernel while preserving
 the original compressed ramdisk, full DTB, command line, load addresses and
 other non-kernel components. It updates kernel-dependent header fields,
 alignment and the Android boot ID. It does not patch init, change USB
@@ -112,8 +115,8 @@ configuration, sign images or flash partitions.
 AVB-footer images are rejected by default. For a separate signing workflow,
 `--unsigned` explicitly produces an unsigned intermediate, not a flash-ready
 image. Do not reuse an old AVB signature or flash an unsigned candidate
-without establishing bootloader compatibility. The packer has synthetic
-tests, but has not yet been validated against a real device boot image.
+without establishing bootloader compatibility. The wrapper has synthetic tests with a simulated engine, but has not yet
+been validated with real MagiskBoot and a real device boot image.
 Keep off-device partition backups and independent recovery access.
 
 See [boot image packaging](docs/BOOT-IMAGE.md) for supported inputs and
@@ -165,7 +168,7 @@ physical hardware functionality must be verified separately.
 This is an enthusiast project, not an official Xiaomi or Debian release.
 Debian packages retain their original licenses. Thanks to the Debian,
 MediaTek/Linux and [ChopinKernels](https://github.com/ChopinKernels)
-communities, and [Magisk](https://github.com/topjohnwu/Magisk) for the boot tools used in earlier versions.
+communities, and [Magisk](https://github.com/topjohnwu/Magisk) for MagiskBoot, the boot-image packing engine.
 No new license is asserted for the imported device scripts until their
 ownership and licensing are confirmed.
 
