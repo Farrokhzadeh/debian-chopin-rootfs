@@ -231,5 +231,45 @@ class WifiManagementTests(unittest.TestCase):
                 self.assertFalse((root / "trial").exists())
 
 
+
+    def test_boot_recovery_restores_before_association(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            conf = root / "live.conf"
+            conf.write_text("unconfirmed")
+            (root / "trial").write_text("applied\n")
+            (root / "trial.boot").write_text("old-boot\n")
+            (root / "previous.conf").write_text("original")
+            from contextlib import nullcontext
+            with patch.object(manager, "STORE", root), patch.object(manager, "CONF", conf), \
+                 patch.object(manager, "read_private", side_effect=lambda p: p.read_text()), \
+                 patch.object(manager, "boot_id", return_value="new-boot"), \
+                 patch.object(manager, "locked", side_effect=nullcontext), \
+                 patch.object(manager, "cli") as cli:
+                manager.boot_recover()
+                self.assertEqual(conf.read_text(), "original")
+                self.assertFalse((root / "trial").exists())
+                cli.assert_not_called()
+
+    def test_same_boot_recovery_does_not_acquire_lock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "trial").write_text("applied\n")
+            (root / "trial.boot").write_text("same-boot\n")
+            with patch.object(manager, "STORE", root), \
+                 patch.object(manager, "read_private", side_effect=lambda p: p.read_text()), \
+                 patch.object(manager, "boot_id", return_value="same-boot"), \
+                 patch.object(manager, "locked") as lock:
+                manager.boot_recover()
+                lock.assert_not_called()
+                self.assertTrue((root / "trial").exists())
+
+    def test_no_trial_boot_recovery_is_noop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(manager, "STORE", Path(temp)), patch.object(manager, "locked") as lock:
+                manager.boot_recover()
+                lock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

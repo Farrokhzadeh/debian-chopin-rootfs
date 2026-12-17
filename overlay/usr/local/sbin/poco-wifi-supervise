@@ -82,6 +82,7 @@ def supervise():
             return 78
     except (OSError, subprocess.TimeoutExpired):
         pass
+    subprocess.run(["/usr/local/sbin/poco-wifi", "_boot-recover"], check=True, timeout=10)
     subprocess.run(["/usr/local/sbin/poco-wifi-start", "--hardware-only"],
                    check=True, timeout=140)
     if STOP or mode() == "ethernet":

@@ -28,7 +28,7 @@ Do not enable unauthenticated rescue Telnet.
 
 The Ethernet service uses Restart=on-failure so a successful exit in RNDIS
 mode cannot cause an endless restart loop. Network mode selection remains a
-boot-time decision. The new Wi-Fi code is not yet device-activated. The service reports startup
+boot-time decision. Cold boot and physical multi-AP failover must be verified separately. The service reports startup
 ready on its first DHCP lease or after a 45-second association window; this
 is not an Internet-readiness guarantee. Repeated fatal startup failures
 are bounded by systemd start limits and require local intervention.
@@ -49,7 +49,9 @@ Edits are private and staged, not applied to the running connection. Run
 rollback timer. Reconnect and run `sudo poco-wifi confirm` only after checking
 the intended network and SSH access. Otherwise the old config is restored.
 `sudo poco-wifi rollback` requests immediate restoration during a trial.
-Do not reboot during a trial; transient timers do not survive reboot.
+An unconfirmed trial is restored from a durable private backup before the
+next Wi-Fi startup on a different boot ID, even if the transient timer is lost.
+Avoid deliberate reboot during a trial unless testing recovery locally.
 Keep a local recovery path for the first real configuration change.
 `sudo poco-wifi reconnect` requests reconnection without editing profiles.
 
