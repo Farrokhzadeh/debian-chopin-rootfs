@@ -8,6 +8,8 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import shutil
+import subprocess
 import struct
 import tempfile
 import zlib
@@ -102,38 +104,52 @@ def boot_parts(data, allow_unsigned=False):
     return data[:page], parts, avb
 
 
-def pack(base, replacement, allow_unsigned):
+def pack(base, replacement, allow_unsigned, engine):
     header, parts, avb = boot_parts(base, allow_unsigned)
     kernel_raw(parts[0])
     raw = kernel_raw(replacement)
-    parts[0] = (replacement if replacement.startswith(b"\x1f\x8b") else gzip.compress(raw, mtime=0)) if parts[0].startswith(b"\x1f\x8b") else raw
+    # Preserve the source kernel compression and all other on-disk sections.
+    kernel = (replacement if replacement.startswith(b"\x1f\x8b") else gzip.compress(raw, mtime=0)) if parts[0].startswith(b"\x1f\x8b") else raw
     page = len(header)
-    h = bytearray(header)
-    struct.pack_into("<I", h, 8, len(parts[0]))
-    if parts[3]:
-        struct.pack_into("<Q", h, 1636, page + sum(align(len(p), page) for p in parts[:3]))
-    digest = hashlib.sha1()
-    for p in parts:
-        digest.update(p)
-        digest.update(struct.pack("<I", len(p)))
-    h[576:608] = digest.digest().ljust(32, b"\0")
-    output = bytes(h) + b"".join(p.ljust(align(len(p), page), b"\0") for p in parts)
+    payload_end = page + sum(align(len(p), page) for p in parts)
+    env = dict(os.environ)
+    env.pop("PATCHVBMETAFLAG", None)
+    with tempfile.TemporaryDirectory(prefix="chopin-boot-") as directory:
+        work = Path(directory)
+        # Never carry an obsolete AVB signature into a changed image.
+        (work / "base.img").write_bytes(base[:payload_end])
+        subprocess.run([engine, "unpack", "-n", "base.img"], cwd=work, env=env, check=True)
+        require((work / "kernel").is_file(), "MagiskBoot did not extract a kernel")
+        (work / "kernel").write_bytes(kernel)
+        subprocess.run([engine, "repack", "-n", "base.img", "candidate.img"], cwd=work, env=env, check=True)
+        output = read(work / "candidate.img")
     require(not avb or len(output) <= len(base), "Candidate exceeds original partition dump")
     new_header, new_parts, new_avb = boot_parts(output)
-    require(new_header == bytes(h) and new_parts == parts and not new_avb and kernel_raw(new_parts[0]) == raw,
-            "Repack verification failed")
+    require(not new_avb and new_parts[1:] == parts[1:] and kernel_raw(new_parts[0]) == raw,
+            "MagiskBoot output changed a non-kernel component or contains the wrong kernel")
+    require(new_parts[0] == kernel, "MagiskBoot changed the supplied kernel encoding")
+    expected_header = bytearray(header)
+    struct.pack_into("<I", expected_header, 8, len(kernel))
+    if parts[3]:
+        struct.pack_into("<Q", expected_header, 1636, page + sum(align(len(p), page) for p in new_parts[:3]))
+    # MagiskBoot owns the boot ID recalculation; verify all other bytes.
+    expected_header[576:608] = new_header[576:608]
+    require(new_header == bytes(expected_header), "MagiskBoot changed unexpected boot header fields")
     return output, new_parts, avb
 
 
 def main():
     parser = argparse.ArgumentParser(description="Chopin Android v2 kernel-only boot packer (no flashing)")
+    parser.add_argument("--magiskboot", default=os.environ.get("MAGISKBOOT", "magiskboot"), help="Path to a trusted host-compatible MagiskBoot executable")
     parser.add_argument("--unsigned", action="store_true", help="Permit unsigned payload from an AVB base; separate signing/validation required")
     parser.add_argument("kernel", type=Path, help="ARM64 Image or Image.gz (not Image.gz-dtb)")
     parser.add_argument("base_boot", type=Path, help="Known-working boot image from the same device")
     parser.add_argument("output_boot", type=Path)
     args = parser.parse_args()
     require(not os.path.lexists(args.output_boot), "Output already exists")
-    output, parts, avb = pack(read(args.base_boot), read(args.kernel), args.unsigned)
+    engine = shutil.which(args.magiskboot)
+    require(engine is not None, "MagiskBoot not found; install it or pass --magiskboot PATH")
+    output, parts, avb = pack(read(args.base_boot), read(args.kernel), args.unsigned, str(Path(engine).resolve()))
     # Publish only the verified image, atomically and without overwriting.
     with tempfile.NamedTemporaryFile(dir=args.output_boot.parent, prefix=".boot-", delete=False) as f:
         temp = Path(f.name)
@@ -155,6 +171,6 @@ def main():
 
 try:
     main()
-except (ValueError, OSError, struct.error, zlib.error) as exc:
+except (ValueError, OSError, struct.error, zlib.error, subprocess.CalledProcessError) as exc:
     raise SystemExit(f"Error: {exc}")
 PY
