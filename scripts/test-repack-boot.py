@@ -229,6 +229,45 @@ class BootPackerTests(unittest.TestCase):
             self.run_packer(fixture()[0], ok=False)
         self.assertFalse(self.out.exists())
 
+    def test_preserve_avb_layout(self):
+        base, original = fixture(signed=True, dtb=dt_table(), recovery=False)
+        p = self.run_packer(base, "--preserve-avb-layout")
+        data = self.out.read_bytes()
+        parts, end = inspect(data)
+        self.assertEqual(len(data), len(base))
+        self.assertEqual(parts[1:], original[1:])
+        self.assertEqual(data[-64:-60], b"AVBf")
+        _, _, old_end, old_off, size = struct.unpack_from(">IIQQQ", base, len(base)-60)
+        _, _, new_end, new_off, new_size = struct.unpack_from(">IIQQQ", data, len(data)-60)
+        self.assertEqual(new_end, end)
+        self.assertEqual(new_off, max(old_off, end))
+        self.assertEqual(size, new_size)
+        self.assertEqual(data[new_off:new_off+size], base[old_off:old_off+size])
+        self.assertIn("NOT a newly signed", p.stdout)
+
+    def test_preserve_avb_relocates_for_larger_kernel(self):
+        import random
+        base, _ = fixture(signed=True, recovery=False)
+        self.kernel.write_bytes(image(random.Random(42).randbytes(2500)))
+        self.run_packer(base, "--preserve-avb-layout")
+        data = self.out.read_bytes()
+        _, _, _, old_off, size = struct.unpack_from(">IIQQQ", base, len(base)-60)
+        _, _, new_end, new_off, _ = struct.unpack_from(">IIQQQ", data, len(data)-60)
+        self.assertGreater(new_off, old_off)
+        self.assertEqual(new_off, new_end)
+        self.assertEqual(data[new_off:new_off+size], base[old_off:old_off+size])
+        self.assertEqual(len(data), len(base))
+
+    def test_preserve_avb_refuses_missing_footer(self):
+        self.run_packer(fixture()[0], "--preserve-avb-layout", ok=False)
+        self.assertFalse(self.out.exists())
+
+    def test_preserve_avb_refuses_oversized_kernel(self):
+        import random
+        self.kernel.write_bytes(image(random.Random(43).randbytes(24000)))
+        self.run_packer(fixture(signed=True)[0], "--preserve-avb-layout", ok=False)
+        self.assertFalse(self.out.exists())
+
     def test_truncated_input(self):
         self.run_packer(fixture()[0][:-PAGE], ok=False)
         self.assertFalse(self.out.exists())
