@@ -22,9 +22,10 @@ The original deployment used a Chopin phone and a compatible Xiaomi Android
 vendor firmware. Hardware compatibility depends on the kernel, firmware,
 partition layout and boot init. Wi-Fi supervision, DHCP recovery and the shared Bluetooth/WLAN calibration
 sequence have been tested on a running Chopin installation, including a
-reboot. Full rootfs installation, the latest serial-device timeout change,
-physical multi-AP failover and real configuration rollback across power loss
-still require hardware validation.
+reboot. The serial-device timeout has also been verified on hardware: boot
+completed in approximately 27–32 seconds instead of 103 seconds. Full rootfs
+installation, physical multi-AP failover and real configuration rollback
+across power loss still require hardware validation.
 
 ## Quick build (Ubuntu / WSL2)
 
@@ -109,9 +110,9 @@ MagiskBoot receives the complete original image, unpacks it, and repacks
 it after only the extracted kernel file is replaced. No custom AVB
 handling, padding, signing, or ramdisk patching is performed. Output size
 and metadata handling are determined by MagiskBoot.
-Check the resulting image independently before flashing. The restored
-wrapper's command sequence has been tested with a simulated engine,
-not boot-tested with the new kernel.
+Check the resulting image independently before flashing. On 2026-12-17 the
+restored wrapper with official MagiskBoot v31.1 produced a bootable 128 MiB
+Chopin image; the kernel, original ramdisk, DTB and AVB layout were verified.
 
 See [boot image packaging](docs/BOOT-IMAGE.md) for supported inputs and
 verification details.
@@ -153,6 +154,9 @@ docs/                    Hardware and boot notes
 Run `make check` locally to validate boot-packer, battery, haptic and network tests, script syntax,
 service executable paths and bundled binary checksums. Run `make build` to
 build the rootfs. No GitHub Actions workflows are configured.
+On 2026-12-17, `make check` passed on ARM64 Debian: 3 wrapper, 15 battery,
+13 haptic and 28 network checks (59 total), plus the bundled asset and
+syntax checks.
 
 Source checks do not replace a device boot test. The rootfs build and
 physical hardware functionality must be verified separately.
