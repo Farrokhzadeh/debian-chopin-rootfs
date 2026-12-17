@@ -126,6 +126,12 @@ else
     echo "wlan0 already exists; skipping driver/NVRAM/power initialization"
 fi
 
+# Limit only vendor diagnostic verbosity after the stock radio is initialized.
+# Failure is non-fatal; never change calibration or association behavior.
+if [ -x /usr/local/sbin/poco-wlan-loglevel ]; then
+    /usr/local/sbin/poco-wlan-loglevel || echo "WARN: could not set WLAN debug log level"
+fi
+
 # 7) Bring interface up.
 ip link set wlan0 up || fail "could not bring wlan0 up"
 

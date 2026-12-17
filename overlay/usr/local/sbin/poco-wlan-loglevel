@@ -1,0 +1,63 @@
+#!/usr/bin/python3
+"""Reduce known MediaTek WLAN debug chatter, without changing radio settings."""
+import argparse
+from pathlib import Path
+import re
+import sys
+
+PROC = Path("/proc/net/wlan/dbgLevel")
+VERBOSE_MARKER = Path("/etc/poco-wlan-verbose")
+STOCK_MASK = 0x2f
+WARN_ERROR = 0x03
+
+
+def parse_levels(text):
+    levels = {int(a, 16): int(b, 16) for a, b in
+              re.findall(r"\((0x[0-9a-fA-F]+)\):\s*(0x[0-9a-fA-F]+)", text)}
+    if sorted(levels) != list(range(32)) or any(not 0 <= m <= 255 for m in levels.values()):
+        raise ValueError("Unknown WLAN debug-level table")
+    return levels
+
+
+def reconcile(read, write, verbose=False):
+    old = parse_levels(read())
+    expected = {idx: STOCK_MASK if verbose else mask & WARN_ERROR for idx, mask in old.items()}
+    changed = []
+    try:
+        for idx, mask in expected.items():
+            if mask != old[idx]:
+                changed.append(idx)
+                write(f"0x{idx:02x}:0x{mask:02x}\n")
+        if parse_levels(read()) != expected:
+            raise OSError("WLAN debug-level readback mismatch")
+    except (OSError, ValueError):
+        for idx in changed:
+            try:
+                write(f"0x{idx:02x}:0x{old[idx]:02x}\n")
+            except OSError as exc:
+                print(f"Could not restore WLAN debug module {idx}: {exc}", file=sys.stderr)
+        raise
+    return len(changed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verbose", action="store_true",
+                        help="explicitly restore the tested stock 0x2f debug mask")
+    args = parser.parse_args()
+    if not PROC.exists():
+        print("WLAN debug-level control unavailable")
+        return
+    if not args.verbose and VERBOSE_MARKER.exists():
+        return
+    try:
+        count = reconcile(PROC.read_text, PROC.write_text, args.verbose)
+        if count:
+            print(f"WLAN log masks updated for {count} modules")
+    except (OSError, ValueError) as exc:
+        print(f"WLAN debug logging unchanged or rolled back: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

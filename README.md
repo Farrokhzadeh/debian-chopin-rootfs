@@ -172,3 +172,5 @@ ownership and licensing are confirmed.
 
 Keep independent backups and a working recovery path. The project does not
 automatically repartition or flash a phone.
+
+For targeted WLAN diagnostic verbosity control, see [Vendor log volume](docs/VENDOR-LOGGING.md).

@@ -2,12 +2,12 @@
 Description=POCO %i haptic notification
 DefaultDependencies=no
 After=local-fs.target
-Before=shutdown.target %i.target
+Before=shutdown.target umount.target final.target systemd-%i.service %i.target
 
 [Service]
 Type=oneshot
-ExecStart=-/usr/local/sbin/poco-haptic %i
-TimeoutStartSec=4
+ExecStart=/usr/local/sbin/poco-haptic %i
+TimeoutStartSec=5
 
 [Install]
 WantedBy=%i.target

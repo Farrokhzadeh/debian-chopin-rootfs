@@ -1,75 +1,107 @@
-#!/bin/sh
+#!/usr/bin/python3
+"""Two-key, release-only power control for the MediaTek keypad."""
+import errno
+import fcntl
+import os
+from pathlib import Path
+import struct
+import subprocess
+import time
 
-EVENT=/dev/input/event1
-HAPTIC=/usr/local/sbin/poco-haptic
-HELD=/run/button-held
-READY=/run/button-ready
-generation=0
+DEVICE_ROOT = Path("/sys/class/input")
+INPUT_ROOT = Path("/dev/input")
+KEYS = {115: "reboot", 116: "poweroff"}
+HOLD_SECONDS = 2.0
+EVENT = struct.Struct("@llHHi")  # Linux struct input_event on arm64.
+EV_SYN, EV_KEY = 0, 1
+SYN_REPORT, SYN_DROPPED = 0, 3
+EVIOCSCLOCKID = 0x400445a0
 
-rm -f "$HELD" "$READY"
 
-while true; do
-    set -- $(dd if="$EVENT" bs=24 count=1 2>/dev/null |
-        od -An -tu2 -j16 -N8)
+class HoldController:
+    def __init__(self):
+        self.held = {}
+        self.cancelled = False
+        self.desynced = False
 
-    type="$1"
-    code="$2"
-    value="$3"
+    def event(self, kind, code, value, now):
+        if kind == EV_SYN:
+            if code == SYN_DROPPED:
+                self.held.clear()
+                self.cancelled = False
+                self.desynced = True
+            elif code == SYN_REPORT and self.desynced:
+                self.desynced = False
+            return None
+        if self.desynced or kind != EV_KEY or code not in KEYS:
+            return None
+        if value == 1:
+            if code in self.held:
+                return None
+            if self.held:
+                self.cancelled = True
+            self.held[code] = now
+            return None
+        if value != 0 or code not in self.held:
+            return None  # Repeat, unmatched release or unsupported event.
+        start = self.held.pop(code)
+        allowed = not self.cancelled and not self.held
+        if not self.held:
+            self.cancelled = False
+        if allowed and now - start >= HOLD_SECONDS:
+            return KEYS[code]
+        return None
 
-    [ "$type" = "1" ] || continue
 
-    case "$code" in
-        115|116) ;;  # Volume Up / Power
-        *) continue ;;
-    esac
+def keypad_path(root=DEVICE_ROOT, dev=INPUT_ROOT):
+    matches = []
+    for entry in root.glob("event*"):
+        try:
+            if (entry / "device/name").read_text().strip() == "mtk-kpd":
+                matches.append(dev / entry.name)
+        except OSError:
+            continue
+    if len(matches) != 1:
+        raise OSError(f"Expected one MediaTek keypad, found {len(matches)}")
+    return matches[0]
 
-    case "$value" in
-        1)
-            generation=$((generation + 1))
-            token="$code:$generation"
 
-            if [ "$code" = 116 ]; then
-                "$HAPTIC" button >/dev/null 2>&1 &
-            fi
-            echo "$token" > "$HELD"
-            rm -f "$READY"
+def request_action(action):
+    print(f"Accepted hold + release: {action}", flush=True)
+    # Play before asking systemd to stop services. The normal lifecycle hook
+    # also handles command-line shutdown and suppresses an already played event.
+    try:
+        subprocess.run(["/usr/local/sbin/poco-haptic", "ack-" + action],
+                       timeout=4, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Button haptic failed: {exc}", flush=True)
+    subprocess.run(["/bin/systemctl", action], timeout=10, check=True)
 
-            (
-                sleep 2
 
-                [ "$(cat "$HELD" 2>/dev/null)" = "$token" ] ||
-                    exit 0
+def main():
+    path = keypad_path()
+    controller = HoldController()
+    with path.open("rb", buffering=0) as device:
+        try:
+            fcntl.ioctl(device, EVIOCSCLOCKID, struct.pack("i", time.CLOCK_MONOTONIC))
+            monotonic_events = True
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTTY, errno.ENOSYS):
+                raise
+            monotonic_events = False
+        print(f"Listening to {path}; action only on release after {HOLD_SECONDS:g}s", flush=True)
+        while True:
+            data = device.read(EVENT.size * 16)
+            if not data or len(data) % EVENT.size:
+                raise OSError("Keypad stream interrupted")
+            for sec, usec, kind, code, value in EVENT.iter_unpack(data):
+                now = sec + usec / 1000000 if monotonic_events else time.monotonic()
+                action = controller.event(kind, code, value, now)
+                if action:
+                    request_action(action)
+                    # Prevent any further action while shutdown is beginning.
+                    return
 
-                echo "$token" > "$READY"
-            ) &
-            ;;
 
-        0)
-            token="$(cat "$HELD" 2>/dev/null)"
-
-            case "$token" in
-                "$code":*) ;;
-                *) continue ;;
-            esac
-
-            rm -f "$HELD"
-
-            [ "$(cat "$READY" 2>/dev/null)" = "$token" ] ||
-                continue
-
-            rm -f "$READY"
-
-            sleep 0.5
-            sync
-
-            case "$code" in
-                115) /bin/systemctl reboot ;;
-                116) /bin/systemctl poweroff ;;
-            esac
-            ;;
-
-        2)
-            # Ignore key-repeat events.
-            ;;
-    esac
-done
+if __name__ == "__main__":
+    main()
