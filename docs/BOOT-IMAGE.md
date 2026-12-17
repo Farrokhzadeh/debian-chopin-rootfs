@@ -1,47 +1,63 @@
 # Boot image integration
 
-A root filesystem is not an Android boot image. The Debian v1.1.1 init
-source is included in `boot/initramfs/init`, with network rescue made opt-in.
-The complete BusyBox ramdisk, full device tree, boot header and partition
-backups are not included. Obtain a known-working Debian base image for your device, plus the
-kernel from the [Chopin Docker kernel project](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker).
+The root filesystem builder does not construct or modify Android boot
+initramfs images. Obtain a known-working Android boot header v2 image from
+the same device, with its complete Debian ramdisk and full DTB.
 
-Obtain a compatible MagiskBoot executable from
-[Magisk upstream](https://github.com/topjohnwu/Magisk) or build it from source,
-observing its license. The supplied wrapper expects ARM64 MagiskBoot;
-on x86-64 it invokes qemu-aarch64-static.
+## Kernel-only packing
 
-Run from the repository root:
+The packer requires Bash and Python 3. No MagiskBoot, QEMU, sudo, or rootfs
+build is required. Run it with regular files on a Linux filesystem:
 
-    ./scripts/repack-boot.sh KERNEL BASE_BOOT MAGISKBOOT OUTPUT_BOOT
+    ./scripts/repack-boot.sh Image.gz BASE_BOOT OUTPUT_BOOT
 
-By default the wrapper preserves the base init, except for its USB_CONTROLLER
-patch to detect the UDC dynamically. To explicitly install the repository's
-v1.1.1 init into the existing ramdisk instead:
+Use the raw ARM64 Image or the single gzip-compressed Image.gz from a verified
+kernel build. Do not supply Image.gz-dtb or the small community DTB. The
+packer preserves the base kernel compression format, the compressed ramdisk,
+second-stage payload, recovery DTBO, full DTB, command line, load addresses
+and other header data. It updates only kernel bytes, kernel size, necessary
+section offset, Android boot ID and alignment. No init or USB patch is applied.
+The old four-argument MagiskBoot interface and POCO_USE_REPO_INIT option
+have been removed.
 
-    POCO_USE_REPO_INIT=1 ./scripts/repack-boot.sh KERNEL BASE_BOOT MAGISKBOOT OUTPUT_BOOT
+For a base with an AVB footer, packing refuses by default. Only when preparing
+an explicitly unsigned intermediate image for a separate verified signing
+workflow may you use:
 
-The same UDC patch is applied. This does not assemble a new ramdisk or flash
-anything. Verify the base includes the ARM64 BusyBox binary, its required
-applets and the expected initramfs filesystem structure. The bundled init
-uses `/dev/sdc75` (F2FS) as its original root partition default; inspect and
-adapt it to your actual partition layout before use.
+    ./scripts/repack-boot.sh --unsigned Image.gz BASE_BOOT unsigned-candidate.img
 
-Keep verified boot and partition backups. Unpack and compare the candidate's
-kernel, DTB, ramdisk and header metadata before trying a boot. The full DTB
-must be preserved from the known-working image. Read the kernel project's
-[boot packaging guide](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker/blob/main/docs/BOOT-IMAGE.md)
-for the separate kernel-only repacking workflow.
+AVB data from the old image is not valid for a new kernel. The packer checks
+the footer layout but does not validate its cryptographic signature, sign the
+candidate, alter vbmeta, or configure the bootloader. An unsigned candidate
+is not a flash-ready image. Unknown nonzero trailers, unsupported headers and
+combined gzip-kernel/DTB inputs are rejected. Never flash the output merely
+because component verification passed.
 
-Extract the rootfs only onto a verified empty intended Linux root partition,
-preserving numeric ownership, ACLs and xattrs. Do not blindly reuse partition
-numbers from another phone. No automatic partitioning or flashing is provided.
+The packer prints SHA-256 hashes for all output sections and the final image.
+It will not overwrite an input or existing output, read raw block devices,
+or flash anything. Verify the kernel release, vendor-module ABI, signing
+requirements, partition capacity and independent recovery access separately.
+Run `python3 scripts/test-repack-boot.py` for synthetic packer tests.
+Actual-device boot validation remains necessary.
 
-The included init honors `/etc/poco-disable-rescue-telnet` and supplies
-network-mode information expected by the device services. First-boot Telnet
-requires an explicit `/etc/poco-enable-rescue-telnet` marker and the absence
-of the disable marker. Failed-boot network rescue requires the kernel
-command-line flag `poco.rescue_telnet=1`. Both provide unauthenticated root
-access; never enable them on an untrusted network. A normal build creates
-the disable marker and uses SSH public-key authentication. The opt-in
-changes and the repacked image have not been tested on hardware.
+## Rootfs and initramfs integration
+
+The separately maintained Debian v1.1.1 init source is available at
+`boot/initramfs/init`. If building a different initramfs, prepare and verify
+that ramdisk explicitly outside the packer. The included init expects the
+device-specific F2FS root partition and supplies network-mode information
+to the system services. It uses /dev/sdc75 as its original default; inspect
+and adapt to the actual device instead of copying partition numbers blindly.
+The full BusyBox ramdisk, vendor firmware and private device backups are not
+bundled.
+
+The included init honors /etc/poco-disable-rescue-telnet. First-boot Telnet
+requires an explicit /etc/poco-enable-rescue-telnet marker and absence of
+the disable marker. Failed-boot network rescue requires the kernel flag
+poco.rescue_telnet=1. Both provide unauthenticated root access; never enable
+them on an untrusted network. A normal build disables rescue and uses SSH
+public-key authentication.
+
+Keep verified boot and partition backups off the device and an independent
+fastboot/recovery path. Extract rootfs archives only onto the verified intended
+Linux partition. No automatic partitioning, signing or flashing is provided.

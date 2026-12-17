@@ -81,7 +81,7 @@ still requires the device-specific boot and firmware inputs below.
 | Vendor mapping helper | Bundled ARM64 executable; device layout must match |
 | Haptic helper | Bundled ARM64 executable |
 | Vendor modules and calibration | Stock firmware and the actual device |
-| MagiskBoot | [Upstream Magisk](https://github.com/topjohnwu/Magisk), boot repacking only |
+| Kernel-only boot packer | Bash and Python 3; Android boot header v2 |
 
 See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
 and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
@@ -114,7 +114,7 @@ overlay/
   usr/local/sbin/        Device scripts and DHCP hooks
 scripts/
   check.sh               Syntax and service path checks
-  repack-boot.sh          Optional boot repacking
+  repack-boot.sh          Kernel-only boot packing
 assets/                   Bundled helpers, checksums and provenance
 docs/                    Hardware and boot notes
 ```
