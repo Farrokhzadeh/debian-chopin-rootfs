@@ -86,7 +86,7 @@ still requires the device-specific boot and firmware inputs below.
 | Vendor mapping helper | Bundled ARM64 executable; device layout must match |
 | Haptic helper | Bundled ARM64 executable |
 | Vendor modules and calibration | Stock firmware and the actual device |
-| Kernel-only boot packer | Bash, Python 3 and host-compatible [MagiskBoot](https://github.com/topjohnwu/Magisk); Android boot header v2 |
+| Kernel-only boot packer | Bash and ARM64 [MagiskBoot](https://github.com/topjohnwu/Magisk); qemu-aarch64-static on x86-64 |
 
 See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
 and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
@@ -99,27 +99,19 @@ Download and verify the kernel build from the
 Use a known-working Android boot header v2 image from your own device.
 
 ```bash
-./scripts/repack-boot.sh Image.gz boot-original.img boot-new.img
+./scripts/repack-boot.sh Image.gz boot-original.img /path/to/magiskboot boot-new.img
 ```
 
-The wrapper uses Bash, Python 3 and the upstream MagiskBoot executable.
-Install a trusted host-compatible MagiskBoot on PATH, or supply it with
-`--magiskboot /path/to/magiskboot` (or `MAGISKBOOT`). A Linux x86-64 build
-can run in WSL2; a compatible ARM64 build can run on ARM64 Linux. No Magisk
-app installation, sudo or rootfs build is required. It replaces the kernel while preserving
-the original compressed ramdisk, full DTB, command line, load addresses and
-other non-kernel components. It updates kernel-dependent header fields,
-alignment and the Android boot ID. It does not patch init, change USB
-configuration, sign images or flash partitions.
-
-AVB-footer images require an explicit choice. `--unsigned` omits the
-metadata for separate signing. For a known-working, unlocked device that
-already tolerates an original boot-digest mismatch, `--preserve-avb-layout`
-retains the original embedded vbmeta bytes, footer and full partition size
-(e.g. 128 MiB on Chopin). This is a compatibility test, not re-signing:
-the old boot digest can remain stale. Do not use it on a locked device. The wrapper has synthetic tests with a simulated engine, but has not yet
-been validated with real MagiskBoot and a real device boot image.
-Keep off-device partition backups and independent recovery access.
+This is the original MagiskBoot workflow with automatic init edits removed.
+Provide the ARM64 MagiskBoot executable; the wrapper invokes
+`qemu-aarch64-static` on x86-64, and runs it directly on ARM64.
+MagiskBoot receives the complete original image, unpacks it, and repacks
+it after only the extracted kernel file is replaced. No custom AVB
+handling, padding, signing, or ramdisk patching is performed. Output size
+and metadata handling are determined by MagiskBoot.
+Check the resulting image independently before flashing. The restored
+wrapper's command sequence has been tested with a simulated engine,
+not boot-tested with the new kernel.
 
 See [boot image packaging](docs/BOOT-IMAGE.md) for supported inputs and
 verification details.
