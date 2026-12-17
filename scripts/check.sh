@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n build.sh scripts/repack-boot.sh scripts/check.sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-repack-boot.py
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-battery-guard.py
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-haptics.py
 sh -n boot/initramfs/init

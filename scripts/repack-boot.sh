@@ -1,37 +1,135 @@
 #!/usr/bin/env bash
-# Repack a user-supplied Debian v1.1.1 boot image; never flash a device.
+# Pack an Android v2 boot image; never patch init, sign, or flash.
 set -euo pipefail
-if [[ $# != 4 ]]; then
-    echo "Usage: $0 KERNEL BASE_BOOT MAGISKBOOT OUTPUT_BOOT" >&2
-    exit 2
-fi
-repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-kernel=$(realpath -e -- "$1")
-base=$(realpath -e -- "$2")
-magiskboot=$(realpath -e -- "$3")
-output=$(realpath -m -- "$4")
-[[ -f "$kernel" && -f "$base" && -x "$magiskboot" ]] || exit 1
-[[ ! -e "$output" ]] || { echo "Output already exists" >&2; exit 1; }
-runner=()
-if [[ $(uname -m) != aarch64 ]]; then
-    runner=(qemu-aarch64-static)
-fi
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
-cd "$work"
-cp -- "$base" base.img
-"${runner[@]}" "$magiskboot" unpack base.img
-[[ -s ramdisk.cpio ]] || exit 1
-case "${POCO_USE_REPO_INIT:-0}" in
-    0) "${runner[@]}" "$magiskboot" cpio ramdisk.cpio "extract init init-patch" ;;
-    1) cp -- "$repo_dir/boot/initramfs/init" init-patch ;;
-    *) echo "POCO_USE_REPO_INIT must be 0 or 1" >&2; exit 2 ;;
-esac
-sh -n init-patch
-sed -i 's|^readonly USB_CONTROLLER=.*|USB_CONTROLLER="$(ls /sys/class/udc 2>/dev/null \| head -n 1)"|' init-patch
-"${runner[@]}" "$magiskboot" cpio ramdisk.cpio "add 0750 init init-patch"
-cp -- "$kernel" kernel
-"${runner[@]}" "$magiskboot" repack base.img "$output"
-[[ -s "$output" ]]
-sha256sum "$output"
-echo "Nothing was flashed."
+exec python3 - "$@" <<'PY'
+import argparse
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import stat
+import struct
+import tempfile
+import zlib
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read(path):
+    require(stat.S_ISREG(path.stat().st_mode), "Inputs must be regular files, not devices")
+    return path.read_bytes()
+
+
+def align(n, page):
+    return (n + page - 1) // page * page
+
+
+def u32(data, offset):
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def u64(data, offset):
+    return struct.unpack_from("<Q", data, offset)[0]
+
+
+def kernel_raw(data):
+    if data.startswith(b"\x1f\x8b"):
+        decoder = zlib.decompressobj(31)
+        raw = decoder.decompress(data) + decoder.flush()
+        require(decoder.eof and not decoder.unused_data, "Expected a single gzip kernel, not Image.gz-dtb")
+    else:
+        raw = data
+    require(len(raw) >= 64 and raw[56:60] == b"ARM\x64", "Expected an ARM64 Linux Image or Image.gz")
+    return raw
+
+
+def boot_parts(data, allow_unsigned=False):
+    require(len(data) >= 1660 and data[:8] == b"ANDROID!", "Not an Android boot image")
+    require(u32(data, 40) == 2 and u32(data, 1644) == 1660, "Only Android boot header v2 is supported")
+    page = u32(data, 36)
+    require(2048 <= page <= 65536 and page & (page - 1) == 0, "Invalid boot page size")
+    sizes = [u32(data, i) for i in (8, 16, 24, 1632, 1648)]
+    require(sizes[0] and sizes[1] and sizes[4], "Missing kernel, ramdisk, or full DTB")
+    offset = page
+    parts = []
+    for i, size in enumerate(sizes):
+        if i == 3:
+            require(u64(data, 1636) == (offset if size else 0), "Unexpected recovery DTBO offset")
+        end = offset + size
+        padded = align(end, page)
+        require(padded <= len(data), "Truncated boot section")
+        require(not any(data[end:padded]), "Unknown nonzero section padding")
+        parts.append(data[offset:end])
+        offset = padded
+    require(parts[4].startswith(b"\xd0\x0d\xfe\xed"), "Missing full flattened device tree")
+    avb = len(data) >= 64 and data[-64:-60] == b"AVBf"
+    if avb:
+        major, minor, original, vbmeta, size = struct.unpack_from(">IIQQQ", data, len(data) - 60)
+        require(major == 1 and original == offset and original <= vbmeta and size >= 256 and
+                vbmeta + size <= len(data) - 64 and data[vbmeta:vbmeta+4] == b"AVB0" and
+                not any(data[offset:vbmeta]) and not any(data[vbmeta+size:-64]), "Unexpected AVB layout")
+        require(allow_unsigned, "AVB footer present; use --unsigned only to create a candidate for separate signing")
+    else:
+        require(not any(data[offset:]), "Unknown trailing data or signature; refusing to discard it")
+    return data[:page], parts, avb
+
+
+def pack(base, replacement, allow_unsigned):
+    header, parts, avb = boot_parts(base, allow_unsigned)
+    kernel_raw(parts[0])
+    raw = kernel_raw(replacement)
+    parts[0] = (replacement if replacement.startswith(b"\x1f\x8b") else gzip.compress(raw, mtime=0)) if parts[0].startswith(b"\x1f\x8b") else raw
+    page = len(header)
+    h = bytearray(header)
+    struct.pack_into("<I", h, 8, len(parts[0]))
+    if parts[3]:
+        struct.pack_into("<Q", h, 1636, page + sum(align(len(p), page) for p in parts[:3]))
+    digest = hashlib.sha1()
+    for p in parts:
+        digest.update(p)
+        digest.update(struct.pack("<I", len(p)))
+    h[576:608] = digest.digest().ljust(32, b"\0")
+    output = bytes(h) + b"".join(p.ljust(align(len(p), page), b"\0") for p in parts)
+    require(not avb or len(output) <= len(base), "Candidate exceeds original partition dump")
+    new_header, new_parts, new_avb = boot_parts(output)
+    require(new_header == bytes(h) and new_parts == parts and not new_avb and kernel_raw(new_parts[0]) == raw,
+            "Repack verification failed")
+    return output, new_parts, avb
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Chopin Android v2 kernel-only boot packer (no flashing)")
+    parser.add_argument("--unsigned", action="store_true", help="Permit unsigned payload from an AVB base; separate signing/validation required")
+    parser.add_argument("kernel", type=Path, help="ARM64 Image or Image.gz (not Image.gz-dtb)")
+    parser.add_argument("base_boot", type=Path, help="Known-working boot image from the same device")
+    parser.add_argument("output_boot", type=Path)
+    args = parser.parse_args()
+    require(not os.path.lexists(args.output_boot), "Output already exists")
+    output, parts, avb = pack(read(args.base_boot), read(args.kernel), args.unsigned)
+    # Publish only the verified image, atomically and without overwriting.
+    with tempfile.NamedTemporaryFile(dir=args.output_boot.parent, prefix=".boot-", delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(output)
+            f.flush()
+            os.fsync(f.fileno())
+            os.link(temp, args.output_boot)
+        finally:
+            temp.unlink(missing_ok=True)
+    print("Verified: kernel replaced; raw ramdisk, second stage, recovery DTBO and full DTB preserved.")
+    for name, data in zip(("kernel", "ramdisk", "second", "recovery_dtbo", "dtb"), parts):
+        print(f"{hashlib.sha256(data).hexdigest()}  {name}")
+    print(f"{hashlib.sha256(output).hexdigest()}  {args.output_boot}")
+    if avb:
+        print("UNSIGNED CANDIDATE: original AVB signature not copied; separate signing and validation required.")
+    print("Nothing was flashed.")
+
+
+try:
+    main()
+except (ValueError, OSError, struct.error, zlib.error) as exc:
+    raise SystemExit(f"Error: {exc}")
+PY
