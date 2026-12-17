@@ -37,16 +37,27 @@ Both raw flattened device trees and Android DT table version 0 containers
 headers, entry bounds and embedded FDT magic/size are checked; the complete
 original DTB section is retained byte-for-byte, including its table metadata.
 
-For a base with an AVB footer, packing refuses by default. Only when preparing
-an explicitly unsigned intermediate image for a separate verified signing
-workflow may you use:
+For a base with an AVB footer, packing refuses by default. Choose one of
+two explicit, mutually exclusive modes. To prepare an unsigned intermediate
+image for a separate signing workflow, use:
 
     ./scripts/repack-boot.sh --unsigned Image.gz BASE_BOOT unsigned-candidate.img
 
-AVB data from the old image is not valid for a new kernel. The packer checks
-the footer layout but does not validate its cryptographic signature, sign the
-candidate, alter vbmeta, or configure the bootloader. An unsigned candidate
-is not a flash-ready image. Unknown nonzero trailers, unsupported headers and
+For an already-unlocked device with a known-working full partition dump
+that already tolerates an original boot-digest mismatch, a compatibility
+candidate can retain the exact embedded vbmeta blob and partition size:
+
+    ./scripts/repack-boot.sh --preserve-avb-layout Image.gz BASE_BOOT OUTPUT_BOOT
+
+On Chopin this retains the 134217728-byte (128 MiB) layout. The wrapper keeps
+the original vbmeta location when possible, relocates it if the new payload
+requires more space, updates only the external AVB footer offsets, and
+zero-fills the unused space. The signed vbmeta blob is copied unchanged;
+its old boot digest is not updated. This is NOT a new signature or an
+AVB-verified image, and bootloader acceptance is not guaranteed. Do not
+use this mode on a locked device. Neither mode changes the installed
+vbmeta partition, configures the bootloader, or flashes anything. A fresh
+trusted signature requires a separate signing workflow. Unknown nonzero trailers, unsupported headers and
 combined gzip-kernel/DTB inputs are rejected. Never flash the output merely
 because component verification passed.
 
