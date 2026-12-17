@@ -98,14 +98,38 @@ def boot_parts(data, allow_unsigned=False):
         require(major == 1 and original == offset and original <= vbmeta and size >= 256 and
                 vbmeta + size <= len(data) - 64 and data[vbmeta:vbmeta+4] == b"AVB0" and
                 not any(data[offset:vbmeta]) and not any(data[vbmeta+size:-64]), "Unexpected AVB layout")
-        require(allow_unsigned, "AVB footer present; use --unsigned only to create a candidate for separate signing")
+        require(allow_unsigned, "AVB footer present; choose --unsigned or --preserve-avb-layout explicitly")
     else:
         require(not any(data[offset:]), "Unknown trailing data or signature; refusing to discard it")
     return data[:page], parts, avb
 
 
-def pack(base, replacement, allow_unsigned, engine):
-    header, parts, avb = boot_parts(base, allow_unsigned)
+def preserve_avb_layout(base, output):
+    # Preserve the exact original signed vbmeta blob. Its boot hash is NOT
+    # refreshed, and this operation does NOT sign or verify the new image.
+    # Only the external footer's offsets and the zero padding may change.
+    _, _, _, old_offset, size = struct.unpack_from(">IIQQQ", base, len(base) - 60)
+    vbmeta = base[old_offset:old_offset + size]
+    header, parts, has_avb = boot_parts(output)
+    require(not has_avb, "Unexpected AVB in MagiskBoot candidate")
+    payload_end = len(header) + sum(align(len(p), len(header)) for p in parts)
+    # Retain the original metadata location whenever the payload fits.
+    offset = max(old_offset, payload_end)
+    footer_start = len(base) - 64
+    require(offset + size <= footer_start, "Candidate and original AVB metadata exceed partition size")
+    footer = bytearray(base[-64:])
+    struct.pack_into(">QQ", footer, 12, payload_end, offset)
+    candidate = (output[:payload_end] + bytes(offset - payload_end) + vbmeta +
+                 bytes(footer_start - offset - size) + footer)
+    new_header, new_parts, new_avb = boot_parts(candidate, True)
+    require(len(candidate) == len(base) and new_avb and new_header == header and new_parts == parts and
+            candidate[offset:offset+size] == vbmeta, "AVB layout preservation failed")
+    return candidate
+
+
+def pack(base, replacement, allow_unsigned, engine, keep_avb=False):
+    header, parts, avb = boot_parts(base, allow_unsigned or keep_avb)
+    require(not keep_avb or avb, "--preserve-avb-layout requires an original AVB footer")
     kernel_raw(parts[0])
     raw = kernel_raw(replacement)
     # Preserve the source kernel compression and all other on-disk sections.
@@ -116,7 +140,7 @@ def pack(base, replacement, allow_unsigned, engine):
     env.pop("PATCHVBMETAFLAG", None)
     with tempfile.TemporaryDirectory(prefix="chopin-boot-") as directory:
         work = Path(directory)
-        # Never carry an obsolete AVB signature into a changed image.
+        # Pack only the boot payload with MagiskBoot. Handle AVB separately.
         (work / "base.img").write_bytes(base[:payload_end])
         subprocess.run([engine, "unpack", "-n", "base.img"], cwd=work, env=env, check=True)
         require((work / "kernel").is_file(), "MagiskBoot did not extract a kernel")
@@ -135,13 +159,17 @@ def pack(base, replacement, allow_unsigned, engine):
     # MagiskBoot owns the boot ID recalculation; verify all other bytes.
     expected_header[576:608] = new_header[576:608]
     require(new_header == bytes(expected_header), "MagiskBoot changed unexpected boot header fields")
+    if keep_avb:
+        output = preserve_avb_layout(base, output)
     return output, new_parts, avb
 
 
 def main():
     parser = argparse.ArgumentParser(description="Chopin Android v2 kernel-only boot packer (no flashing)")
     parser.add_argument("--magiskboot", default=os.environ.get("MAGISKBOOT", "magiskboot"), help="Path to a trusted host-compatible MagiskBoot executable")
-    parser.add_argument("--unsigned", action="store_true", help="Permit unsigned payload from an AVB base; separate signing/validation required")
+    avb_mode = parser.add_mutually_exclusive_group()
+    avb_mode.add_argument("--unsigned", action="store_true", help="Omit AVB metadata; separate signing/validation required")
+    avb_mode.add_argument("--preserve-avb-layout", action="store_true", help="Retain original partition size and unchanged AVB metadata; new kernel digest is NOT signed")
     parser.add_argument("kernel", type=Path, help="ARM64 Image or Image.gz (not Image.gz-dtb)")
     parser.add_argument("base_boot", type=Path, help="Known-working boot image from the same device")
     parser.add_argument("output_boot", type=Path)
@@ -149,7 +177,7 @@ def main():
     require(not os.path.lexists(args.output_boot), "Output already exists")
     engine = shutil.which(args.magiskboot)
     require(engine is not None, "MagiskBoot not found; install it or pass --magiskboot PATH")
-    output, parts, avb = pack(read(args.base_boot), read(args.kernel), args.unsigned, str(Path(engine).resolve()))
+    output, parts, avb = pack(read(args.base_boot), read(args.kernel), args.unsigned, str(Path(engine).resolve()), args.preserve_avb_layout)
     # Publish only the verified image, atomically and without overwriting.
     with tempfile.NamedTemporaryFile(dir=args.output_boot.parent, prefix=".boot-", delete=False) as f:
         temp = Path(f.name)
@@ -164,7 +192,10 @@ def main():
     for name, data in zip(("kernel", "ramdisk", "second", "recovery_dtbo", "dtb"), parts):
         print(f"{hashlib.sha256(data).hexdigest()}  {name}")
     print(f"{hashlib.sha256(output).hexdigest()}  {args.output_boot}")
-    if avb:
+    if args.preserve_avb_layout:
+        print(f"Original partition layout retained: {len(output)} bytes; embedded AVB metadata unchanged.")
+        print("WARNING: original AVB boot digest may be stale; NOT a newly signed or verified image. Unlocked-device compatibility test only.")
+    elif avb:
         print("UNSIGNED CANDIDATE: original AVB signature not copied; separate signing and validation required.")
     print("Nothing was flashed.")
 
