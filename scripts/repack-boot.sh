@@ -46,6 +46,31 @@ def kernel_raw(data):
     return raw
 
 
+def validate_fdt(data):
+    require(len(data) >= 40 and data[:4] == b"\xd0\x0d\xfe\xed", "Missing full flattened device tree")
+    total = struct.unpack_from(">I", data, 4)[0]
+    require(40 <= total <= len(data), "Invalid FDT size")
+
+
+def validate_dtb(data):
+    if not data.startswith(b"\xd7\xb7\xab\x1e"):
+        validate_fdt(data)
+        return
+    # Android dt_table v0, with big-endian header and entries. Keep the
+    # complete table unchanged, including IDs, custom fields and padding.
+    require(len(data) >= 32, "Truncated Android DT table header")
+    _, total, header, entry, count, start, page, version = struct.unpack_from(">8I", data)
+    require(version == 0 and 32 <= header <= start <= total <= len(data) and
+            entry >= 32 and count > 0 and count <= (total - start) // entry,
+            "Invalid or unsupported Android DT table")
+    end = start + entry * count
+    for i in range(count):
+        size, offset = struct.unpack_from(">2I", data, start + i * entry)
+        require(end <= offset <= total and 40 <= size <= total - offset,
+                "Invalid Android DT table entry bounds")
+        validate_fdt(data[offset:offset + size])
+
+
 def boot_parts(data, allow_unsigned=False):
     require(len(data) >= 1660 and data[:8] == b"ANDROID!", "Not an Android boot image")
     require(u32(data, 40) == 2 and u32(data, 1644) == 1660, "Only Android boot header v2 is supported")
@@ -64,7 +89,7 @@ def boot_parts(data, allow_unsigned=False):
         require(not any(data[end:padded]), "Unknown nonzero section padding")
         parts.append(data[offset:end])
         offset = padded
-    require(parts[4].startswith(b"\xd0\x0d\xfe\xed"), "Missing full flattened device tree")
+    validate_dtb(parts[4])
     avb = len(data) >= 64 and data[-64:-60] == b"AVBf"
     if avb:
         major, minor, original, vbmeta, size = struct.unpack_from(">IIQQQ", data, len(data) - 60)
