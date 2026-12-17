@@ -6,10 +6,20 @@ the same device, with its complete Debian ramdisk and full DTB.
 
 ## Kernel-only packing
 
-The packer requires Bash and Python 3. No MagiskBoot, QEMU, sudo, or rootfs
-build is required. Run it with regular files on a Linux filesystem:
+The wrapper requires Bash, Python 3, and a trusted MagiskBoot executable
+compatible with your host. Obtain it from the [official Magisk project](https://github.com/topjohnwu/Magisk)
+or build it from upstream source. On WSL2, use a Linux x86-64 executable;
+on ARM64, use a compatible ARM64 executable. An Android-only binary may
+require a compatible runtime. No sudo or rootfs build is required.
+Run with regular files on a Linux filesystem:
 
     ./scripts/repack-boot.sh Image.gz BASE_BOOT OUTPUT_BOOT
+
+MagiskBoot is found on PATH by default. To select a specific executable:
+
+    ./scripts/repack-boot.sh --magiskboot /path/to/magiskboot Image.gz BASE_BOOT OUTPUT_BOOT
+
+The MAGISKBOOT environment variable is also supported.
 
 Use the raw ARM64 Image or the single gzip-compressed Image.gz from a verified
 kernel build. Do not supply Image.gz-dtb or the small community DTB. The
@@ -17,8 +27,10 @@ packer preserves the base kernel compression format, the compressed ramdisk,
 second-stage payload, recovery DTBO, full DTB, command line, load addresses
 and other header data. It updates only kernel bytes, kernel size, necessary
 section offset, Android boot ID and alignment. No init or USB patch is applied.
-The old four-argument MagiskBoot interface and POCO_USE_REPO_INIT option
-have been removed.
+The wrapper calls MagiskBoot's unpack -n and repack -n commands in an
+isolated temporary directory and checks the resulting raw sections and
+header fields. There is no independent boot packing implementation or
+fallback engine. The former POCO_USE_REPO_INIT option is not supported.
 
 Both raw flattened device trees and Android DT table version 0 containers
 (such as the stock Chopin table with magic 0xd7b7ab1e) are supported. Table
@@ -42,8 +54,9 @@ The packer prints SHA-256 hashes for all output sections and the final image.
 It will not overwrite an input or existing output, read raw block devices,
 or flash anything. Verify the kernel release, vendor-module ABI, signing
 requirements, partition capacity and independent recovery access separately.
-Run `python3 scripts/test-repack-boot.py` for synthetic packer tests.
-Actual-device boot validation remains necessary.
+Run `python3 scripts/test-repack-boot.py` for synthetic wrapper tests using
+a simulated MagiskBoot executable. Real MagiskBoot integration and
+actual-device boot validation remain necessary.
 
 ## Rootfs and initramfs integration
 
