@@ -22,17 +22,33 @@ def padded(data):
     return data + b"\0" * (-len(data) % PAGE)
 
 
-def fixture(signed=False, compressed=True):
+def fdt(size=72):
+    # Minimal root-node FDT with a reserved-memory terminator.
+    header = struct.pack(">10I", 0xd00dfeed, size, 56, 72, 40, 17, 16, 0, 0, 16)
+    body = bytes(16) + struct.pack(">4I", 1, 0, 2, 9)
+    return (header + body).ljust(size, b"\0")
+
+
+def dt_table():
+    # Reproduce the reported Chopin table: 201848 bytes, FDT at 64.
+    tree = fdt(201848 - 64)
+    header = struct.pack(">8I", 0xd7b7ab1e, 201848, 32, 32, 1, 32, 2048, 0)
+    entry = struct.pack(">8I", len(tree), 64, 0x6893, 1, 2, 3, 4, 5)
+    return header + entry + tree
+
+
+def fixture(signed=False, compressed=True, dtb=None, recovery=True):
     old = image(b"old" * 1000)
     kernel = gzip.compress(old, mtime=0) if compressed else old
-    parts = [kernel, b"ramdisk bytes\0", b"second", b"recovery DTBO", b"\xd0\x0d\xfe\xed" + b"full device tree"]
+    parts = [kernel, b"ramdisk bytes\0", b"second" if recovery else b"",
+             b"recovery DTBO" if recovery else b"", fdt() if dtb is None else dtb]
     h = bytearray(PAGE)
     h[:8] = b"ANDROID!"
     for off, value in zip((8, 16, 24, 1632, 1648), map(len, parts)):
         struct.pack_into("<I", h, off, value)
     for off, value in ((12, 0x40080000), (20, 0x51000000), (36, PAGE), (40, 2), (1644, 1660)):
         struct.pack_into("<I", h, off, value)
-    struct.pack_into("<Q", h, 1636, PAGE + sum(len(padded(p)) for p in parts[:3]))
+    struct.pack_into("<Q", h, 1636, PAGE + sum(len(padded(p)) for p in parts[:3]) if recovery else 0)
     h[64:76] = b"console=tty0"
     h[608:616] = b"extraarg"
     struct.pack_into("<Q", h, 1652, 0x47800000)
@@ -127,6 +143,44 @@ class BootPackerTests(unittest.TestCase):
         self.out.write_bytes(b"keep me")
         self.run_packer(fixture()[0], ok=False)
         self.assertEqual(self.out.read_bytes(), b"keep me")
+
+    def test_chopin_dt_table_preserved(self):
+        table = dt_table()
+        base, original = fixture(dtb=table, recovery=False)
+        self.run_packer(base)
+        parts, _ = inspect(self.out.read_bytes())
+        self.assertEqual(parts[1:], original[1:])
+        self.assertEqual(parts[4], table)
+        self.assertEqual(parts[4][64:68], b"\xd0\x0d\xfe\xed")
+
+    def test_dt_table_bad_entry_offset_refused(self):
+        table = bytearray(dt_table())
+        struct.pack_into(">I", table, 36, 32)
+        self.run_packer(fixture(dtb=bytes(table))[0], ok=False)
+        self.assertFalse(self.out.exists())
+
+    def test_dt_table_bad_entry_size_refused(self):
+        table = bytearray(dt_table())
+        struct.pack_into(">I", table, 32, len(table))
+        self.run_packer(fixture(dtb=bytes(table))[0], ok=False)
+        self.assertFalse(self.out.exists())
+
+    def test_dt_table_invalid_fdt_refused(self):
+        table = bytearray(dt_table())
+        table[64:68] = bytes(4)
+        self.run_packer(fixture(dtb=bytes(table))[0], ok=False)
+        self.assertFalse(self.out.exists())
+
+    def test_dt_table_truncated_header_refused(self):
+        self.run_packer(fixture(dtb=dt_table()[:16])[0], ok=False)
+        self.assertFalse(self.out.exists())
+
+    def test_dt_table_avb_policy(self):
+        base, original = fixture(signed=True, dtb=dt_table(), recovery=False)
+        self.run_packer(base, ok=False)
+        self.assertFalse(self.out.exists())
+        self.run_packer(base, "--unsigned")
+        self.assertEqual(inspect(self.out.read_bytes())[0][1:], original[1:])
 
     def test_truncated_input(self):
         self.run_packer(fixture()[0][:-PAGE], ok=False)
