@@ -58,3 +58,25 @@ Keep a local recovery path for the first real configuration change.
 Unsupported SSID encodings, enterprise security and WPA3-only profile creation
 must be configured manually. The password and derived PSK are sensitive;
 all candidate and backup configurations are root-owned private files.
+
+
+## Shared MediaTek radio calibration
+
+On Chopin, the stock conninfra driver waits for both the Bluetooth and WLAN
+pre-calibration callbacks. When Bluetooth is not registered, it can wait
+60 seconds before proceeding with Wi-Fi alone. Initialize the stock
+`bt_drv_6893.ko` after conninfra/connfem and before the WLAN module.
+This retains the normal calibration mode and does not start Bluetooth
+userspace or make the radio discoverable. If the module is missing or
+insmod returns an error, continue the existing Wi-Fi startup sequence.
+
+The opt-out marker `/etc/poco-wifi-disable-bt-precal` restores the previous
+driver loading sequence on the next boot. Use local recovery to set it if a
+device cannot boot normally.
+
+On one device, a controlled reboot with this driver order completed both
+calibrations successfully (BT and WIFI return code 0). The Wi-Fi service
+startup decreased from 75.2 seconds to 13.2 seconds; full boot target timing
+remained about 103 seconds because of other startup dependencies. Vendor
+modules remain out-of-tree and this result is not a guarantee for every
+firmware or kernel version.

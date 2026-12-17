@@ -51,6 +51,18 @@ if [ ! -d /sys/class/net/wlan0 ]; then
         fi
     done
 
+    # The shared MediaTek calibration waits for both radio callbacks.
+    # Register the stock Bluetooth driver before the WLAN module, without
+    # enabling Bluetooth userspace or bypassing hardware calibration.
+    if [ ! -e /etc/poco-wifi-disable-bt-precal ] &&
+       [ -f bt_drv_6893.ko ] &&
+       ! grep -q '^bt_drv_6893 ' /proc/modules; then
+        echo "Loading bt_drv_6893.ko for shared radio calibration"
+        if ! insmod bt_drv_6893.ko; then
+            echo "WARN: Bluetooth module load failed; using normal Wi-Fi fallback"
+        fi
+    fi
+
     # 4) Create /dev/wmtWifi.
     if [ ! -e /dev/wmtWifi ]; then
         i=0
