@@ -13,7 +13,7 @@ It is not a replacement kernel, Android ROM or universal flashable image.
 - systemd, OpenSSH with public-key authentication, and USB Ethernet DHCP
 - POCO Battery Guard v2: 60–65% power-path hold, temperature protection and 30–70% fallback
 - MediaTek vendor Wi-Fi integration, persistent DHCP supervision and hardware button control
-- Read-only Wi-Fi diagnostics (see [network supervision](docs/NETWORK.md))
+- Wi-Fi diagnostics and staged WPA2 profile management (see [network supervision](docs/NETWORK.md))
 - Bundled ARM64 vendor mapping and haptic helpers, plus a boot-image repacking wrapper
 - Debian v1.1.1 init source with opt-in network rescue
 - A single supported builder, a reviewable filesystem overlay and CI checks

@@ -12,9 +12,8 @@ hook is unchanged. Resolver management assumes the stock rootfs configuration
 
 The supervisor refuses to take over an already-running supplicant. It never
 unloads vendor modules, resets the radio, or reboots the phone. Driver failure
-requires local/manual recovery. The read-only CLI supports status, list and logs;
-interactive credential and priority management are deferred. Saved credentials
-are not migrated or rewritten.
+requires local/manual recovery. The CLI supports read-only status, list, logs and scan, plus staged WPA2-Personal
+profile management. Existing credentials are not migrated or printed.
 
 ## Rollout and recovery
 
@@ -33,3 +32,27 @@ boot-time decision. The new Wi-Fi code is not yet device-activated. The service 
 ready on its first DHCP lease or after a 45-second association window; this
 is not an Internet-readiness guarantee. Repeated fatal startup failures
 are bounded by systemd start limits and require local intervention.
+
+
+## Wi-Fi management
+
+Use `sudo poco-wifi status`, `list`, `scan`, or `logs` for diagnostics.
+To add a WPA2-Personal profile run `sudo poco-wifi add "SSID"`; the password
+is entered privately in a terminal and converted into a derived PSK.
+`sudo poco-wifi priority "SSID" 20` changes preference (higher wins).
+`sudo poco-wifi remove "SSID"` refuses the active or uncertain profile.
+`sudo poco-wifi pending` lists staged SSIDs and priorities, never keys.
+Edits are private and staged, not applied to the running connection. Run
+`sudo poco-wifi discard` to abandon them.
+
+`sudo poco-wifi apply` starts an independent systemd job with a three-minute
+rollback timer. Reconnect and run `sudo poco-wifi confirm` only after checking
+the intended network and SSH access. Otherwise the old config is restored.
+`sudo poco-wifi rollback` requests immediate restoration during a trial.
+Do not reboot during a trial; transient timers do not survive reboot.
+Keep a local recovery path for the first real configuration change.
+`sudo poco-wifi reconnect` requests reconnection without editing profiles.
+
+Unsupported SSID encodings, enterprise security and WPA3-only profile creation
+must be configured manually. The password and derived PSK are sensitive;
+all candidate and backup configurations are root-owned private files.

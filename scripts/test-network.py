@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import tempfile
+import hashlib
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
@@ -21,6 +22,7 @@ def load(name, filename):
 
 supervisor = load("supervisor", "poco-wifi-supervise")
 hook = load("hook", "poco-wifi-dhcp-hook")
+manager = load("manager", "poco-wifi")
 
 
 class NetworkTests(unittest.TestCase):
@@ -116,6 +118,117 @@ class NetworkTests(unittest.TestCase):
         units = ROOT / "overlay/etc/systemd/system"
         self.assertIn("Restart=on-failure", (units / "poco-ethernet-dhcp.service").read_text())
         self.assertIn("RestartPreventExitStatus=78", (units / "poco-wifi.service").read_text())
+
+
+
+class WifiManagementTests(unittest.TestCase):
+    CONF = (
+        'country=GB\nctrl_interface=DIR=/run/wpa_supplicant\n'
+        'network={\n    ssid="home"\n    psk="fake-only-passphrase"\n    priority=10\n}\n'
+        'network={\n    ssid=6775657374\n    psk="another-fake-password"\n}\n'
+    )
+
+    def test_add_hashes_password_and_preserves_config(self):
+        result = manager.add_profile(self.CONF, "test wifi", "testpass123", 5)
+        self.assertTrue(result.startswith(self.CONF.rstrip()))
+        self.assertNotIn("testpass123", result)
+        expected = hashlib.pbkdf2_hmac("sha1", b"testpass123", b"test wifi", 4096, 32).hex()
+        self.assertIn("psk=" + expected, result)
+        self.assertEqual(manager.blocks(result)[1][-1][2], b"test wifi")
+
+    def test_add_hidden(self):
+        self.assertIn("scan_ssid=1", manager.add_profile(self.CONF, "hidden", "testpass123", hidden=True))
+
+    def test_duplicate_and_short_key_refused(self):
+        for ssid, password in [("home", "testpass123"), ("new", "short")]:
+            with self.assertRaises(ValueError):
+                manager.add_profile(self.CONF, ssid, password)
+
+    def test_remove_inactive_preserves_active(self):
+        result = manager.remove_profile(self.CONF, "guest", b"home")
+        self.assertEqual([p[2] for p in manager.blocks(result)[1]], [b"home"])
+        self.assertIn('psk="fake-only-passphrase"', result)
+
+    def test_remove_active_or_unknown_refused(self):
+        for active in [b"home", None, b"unknown"]:
+            with self.assertRaises(ValueError):
+                manager.remove_profile(self.CONF, "home", active)
+
+    def test_priority_preserves_credentials(self):
+        result = manager.priority_profile(self.CONF, "home", 30)
+        self.assertIn("priority=30", result)
+        self.assertNotIn("priority=10", result)
+        self.assertIn('psk="fake-only-passphrase"', result)
+
+    def test_unknown_ssid_syntax_refused(self):
+        with self.assertRaises(ValueError):
+            manager.blocks('network={\nssid=P"unsafe"\n}\n')
+
+    def test_stage_not_live(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            conf = root / "live.conf"
+            conf.write_text(self.CONF)
+            pending = manager.add_profile(self.CONF, "extra", "testpass123")
+            with patch.object(manager, "CONF", conf), patch.object(manager, "STORE", root), \
+                 patch.object(manager, "read_private", side_effect=lambda p: p.read_text()):
+                manager.save_stage(self.CONF, pending)
+                self.assertEqual(conf.read_text(), self.CONF)
+                self.assertEqual(manager.staged(), (self.CONF, pending))
+                conf.write_text(self.CONF + "# external change\n")
+                with self.assertRaises(ValueError):
+                    manager.staged()
+
+    def test_trial_arms_rollback_before_activation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(manager, "STORE", root), \
+                 patch.object(manager, "staged", return_value=("old", "new")), \
+                 patch.object(manager, "connected", return_value=True), \
+                 patch.object(manager, "system") as syscmd:
+                manager.apply()
+                calls = [c.args for c in syscmd.call_args_list]
+                self.assertIn("--on-active=180s", calls[0])
+                self.assertEqual(calls[1], ("systemctl", "is-active", "--quiet", manager.TIMER))
+                self.assertIn("--no-block", calls[2])
+                self.assertEqual((root / "previous.conf").read_text(), "old")
+
+    def test_trial_refuses_offline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(manager, "STORE", Path(temp)), \
+                 patch.object(manager, "staged", return_value=("old", "new")), \
+                 patch.object(manager, "connected", return_value=False), \
+                 patch.object(manager, "system") as syscmd:
+                with self.assertRaises(ValueError):
+                    manager.apply()
+                syscmd.assert_not_called()
+
+    def test_confirm_without_connected_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "trial").write_text("applied\n")
+            with patch.object(manager, "STORE", root), \
+                 patch.object(manager, "read_private", side_effect=lambda p: p.read_text()), \
+                 patch.object(manager, "connected", return_value=False):
+                with self.assertRaises(ValueError):
+                    manager.confirm()
+                self.assertTrue((root / "trial").exists())
+
+    def test_rollback_restores_original(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "trial").write_text("applied\n")
+            (root / "previous.conf").write_text("old")
+            conf = root / "live.conf"
+            conf.write_text("new")
+            with patch.object(manager, "STORE", root), patch.object(manager, "CONF", conf), \
+                 patch.object(manager, "read_private", side_effect=lambda p: p.read_text()), \
+                 patch.object(manager, "cli", return_value="OK"), \
+                 patch.object(manager, "connected", return_value=True), \
+                 patch.object(manager, "system"):
+                manager.rollback()
+                self.assertEqual(conf.read_text(), "old")
+                self.assertFalse((root / "trial").exists())
 
 
 if __name__ == "__main__":
