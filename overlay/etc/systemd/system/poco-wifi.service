@@ -1,14 +1,21 @@
 [Unit]
-Description=POCO MediaTek Wi-Fi initialization
+Description=POCO supervised MediaTek Wi-Fi
 After=local-fs.target poco-ethernet-dhcp.service
 ConditionPathExists=/etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
-Type=oneshot
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=200
 ExecCondition=/bin/sh -c '! grep -qx ethernet /run/network-mode 2>/dev/null'
-ExecStart=/usr/local/sbin/poco-wifi-start
-RemainAfterExit=yes
-TimeoutStartSec=150
+ExecStart=/usr/local/sbin/poco-wifi-supervise
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=15
+TimeoutStopSec=30
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target

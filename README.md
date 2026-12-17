@@ -12,7 +12,8 @@ It is not a replacement kernel, Android ROM or universal flashable image.
 - Debian 12 ARM64 minimal userspace, built with debootstrap
 - systemd, OpenSSH with public-key authentication, and USB Ethernet DHCP
 - POCO Battery Guard v2: 60–65% power-path hold, temperature protection and 30–70% fallback
-- MediaTek vendor Wi-Fi integration and hardware button control
+- MediaTek vendor Wi-Fi integration, persistent DHCP supervision and hardware button control
+- Read-only Wi-Fi diagnostics (see [network supervision](docs/NETWORK.md))
 - Bundled ARM64 vendor mapping and haptic helpers, plus a boot-image repacking wrapper
 - Debian v1.1.1 init source with opt-in network rescue
 - A single supported builder, a reviewable filesystem overlay and CI checks
@@ -121,7 +122,7 @@ docs/                    Hardware and boot notes
 
 ## Local validation
 
-Run `make check` locally to validate battery and haptic tests, script syntax,
+Run `make check` locally to validate battery, haptic and network tests, script syntax,
 service executable paths and bundled binary checksums. Run `make build` to
 build the rootfs. No GitHub Actions workflows are configured.
 

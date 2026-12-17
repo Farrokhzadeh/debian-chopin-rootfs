@@ -1,0 +1,37 @@
+#!/usr/bin/python3
+"""Read-only diagnostics; credentials are never printed."""
+import argparse
+import subprocess
+
+
+def run(args):
+    try:
+        r = subprocess.run(args, timeout=8, text=True, capture_output=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def main():
+    p = argparse.ArgumentParser(description="POCO Wi-Fi diagnostics (read-only)")
+    p.add_argument("command", choices=["status", "list", "logs"])
+    args = p.parse_args()
+    if args.command == "logs":
+        print(run(["journalctl", "-u", "poco-wifi.service", "-n", "50", "--no-pager"]))
+    elif args.command == "list":
+        print(run(["wpa_cli", "-i", "wlan0", "list_networks"]) or "Supplicant unavailable")
+    else:
+        status = run(["wpa_cli", "-i", "wlan0", "status"])
+        signal = run(["wpa_cli", "-i", "wlan0", "signal_poll"])
+        fields = dict(x.split("=", 1) for x in (status + "\n" + signal).splitlines() if "=" in x)
+        print("POCO Wi-Fi status")
+        for label, key in [("State", "wpa_state"), ("SSID", "ssid"), ("Address", "ip_address"),
+                           ("Signal (dBm)", "RSSI"), ("Link (Mbps)", "LINKSPEED"),
+                           ("Frequency (MHz)", "FREQUENCY")]:
+            print(f"{label:18} {fields.get(key, 'unknown')}")
+        print(run(["ip", "-4", "route", "show", "default", "dev", "wlan0"]) or "No default route")
+        print("Service:", run(["systemctl", "show", "poco-wifi.service", "-p", "SubState", "--value"]) or "unknown")
+
+
+if __name__ == "__main__":
+    main()

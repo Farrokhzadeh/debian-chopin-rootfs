@@ -117,6 +117,11 @@ fi
 # 7) Bring interface up.
 ip link set wlan0 up || fail "could not bring wlan0 up"
 
+if [ "${1:-}" = "--hardware-only" ]; then
+    echo "Wi-Fi hardware ready"
+    exit 0
+fi
+
 # 8) Associate if userspace tools/config are available.
 if command -v wpa_supplicant >/dev/null 2>&1 && [ -s "$WPA_CONF" ]; then
     if command -v iw >/dev/null 2>&1 && iw dev wlan0 link 2>/dev/null | grep -q '^Connected to '; then

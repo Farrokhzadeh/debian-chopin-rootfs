@@ -1,0 +1,92 @@
+#!/usr/bin/python3
+"""Manage only the IPv4 address and default route owned by Wi-Fi DHCP."""
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+RUN = Path("/run/poco-wifi-v2")
+STATE = RUN / "lease.json"
+DNS = Path("/etc/resolv.conf")
+IFACE = "wlan0"
+METRIC = "100"
+
+
+def ip(*args, check=True):
+    return subprocess.run(["ip", "-4", *args], check=check,
+                          stdout=subprocess.DEVNULL if not check else None,
+                          stderr=subprocess.DEVNULL if not check else None)
+
+
+def read_state():
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def lease_from_env(env):
+    address = ipaddress.IPv4Address(env["ip"])
+    mask = env.get("subnet", "255.255.255.0")
+    prefix = ipaddress.IPv4Network("0.0.0.0/" + mask).prefixlen
+    routers = env.get("router", "").split()
+    gateway = str(ipaddress.IPv4Address(routers[0])) if routers else None
+    dns = [str(ipaddress.IPv4Address(x)) for x in env.get("dns", "").split()]
+    domain = env.get("domain", "")
+    if domain and (len(domain) > 253 or any(not (c.isascii() and (c.isalnum() or c in ".-")) for c in domain)):
+        domain = ""
+    return {"address": str(address) + "/" + str(prefix), "gateway": gateway,
+            "dns": dns, "domain": domain}
+
+
+def remove(old):
+    if old.get("gateway"):
+        ip("route", "del", "default", "via", old["gateway"], "dev", IFACE,
+           "metric", METRIC, check=False)
+    if old.get("address"):
+        ip("addr", "del", old["address"], "dev", IFACE, check=False)
+
+
+def apply(old, new):
+    # Renewing the same lease must not remove or re-add any address or route.
+    if old.get("address") != new["address"]:
+        ip("addr", "replace", new["address"], "dev", IFACE)
+        if old.get("address"):
+            ip("addr", "del", old["address"], "dev", IFACE, check=False)
+    if old.get("gateway") != new["gateway"] or old.get("address") != new["address"]:
+        if new["gateway"]:
+            ip("route", "replace", "default", "via", new["gateway"], "dev", IFACE,
+               "metric", METRIC)
+        elif old.get("gateway"):
+            ip("route", "del", "default", "via", old["gateway"], "dev", IFACE,
+               "metric", METRIC, check=False)
+    # Do not replace a resolver symlink or overwrite another network manager.
+    if new["dns"] and not DNS.is_symlink() and DNS.is_file():
+        data = "".join("nameserver " + x + "\n" for x in new["dns"])
+        if new["domain"]:
+            data += "search " + new["domain"] + "\n"
+        if DNS.read_text() != data:
+            DNS.write_text(data)
+
+
+def main(event, env):
+    if env.get("interface") != IFACE:
+        raise ValueError("unexpected DHCP interface")
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    old = read_state()
+    if event == "deconfig":
+        remove(old)
+        STATE.unlink(missing_ok=True)
+    elif event in ("bound", "renew"):
+        new = lease_from_env(env)
+        apply(old, new)
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(new) + "\n")
+        tmp.replace(STATE)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main(sys.argv[1], os.environ)
