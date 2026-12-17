@@ -112,10 +112,12 @@ other non-kernel components. It updates kernel-dependent header fields,
 alignment and the Android boot ID. It does not patch init, change USB
 configuration, sign images or flash partitions.
 
-AVB-footer images are rejected by default. For a separate signing workflow,
-`--unsigned` explicitly produces an unsigned intermediate, not a flash-ready
-image. Do not reuse an old AVB signature or flash an unsigned candidate
-without establishing bootloader compatibility. The wrapper has synthetic tests with a simulated engine, but has not yet
+AVB-footer images require an explicit choice. `--unsigned` omits the
+metadata for separate signing. For a known-working, unlocked device that
+already tolerates an original boot-digest mismatch, `--preserve-avb-layout`
+retains the original embedded vbmeta bytes, footer and full partition size
+(e.g. 128 MiB on Chopin). This is a compatibility test, not re-signing:
+the old boot digest can remain stale. Do not use it on a locked device. The wrapper has synthetic tests with a simulated engine, but has not yet
 been validated with real MagiskBoot and a real device boot image.
 Keep off-device partition backups and independent recovery access.
 
