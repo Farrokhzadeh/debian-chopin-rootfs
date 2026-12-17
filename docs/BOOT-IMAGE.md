@@ -27,6 +27,16 @@ and keep independent recovery access before flashing.
 Run `python3 scripts/test-repack-boot.py` for wrapper command-sequence tests
 with a simulated executable; these do not establish hardware bootability.
 
+## Verified kernel upgrade (2026-12-17)
+
+Official ARM64 MagiskBoot v31.1 was extracted from the upstream release APK
+and run directly on Chopin. The [verified kernel build](https://github.com/Farrokhzadeh/chopin-linux-kernel/actions/runs/50105309891)
+was repacked using this exact wrapper. The output retained the full 128 MiB
+size, raw ramdisk, DTB, all non-kernel header fields, embedded vbmeta and AVB
+footer. MagiskBoot updated the offsets and boot ID automatically. The device
+booted successfully; Wi-Fi, SSH and Docker were operational. The preserved
+AVB digest is not a new signature. The tested device was unlocked.
+
 ## Rootfs and initramfs integration
 
 The separately maintained Debian v1.1.1 init source is available at
