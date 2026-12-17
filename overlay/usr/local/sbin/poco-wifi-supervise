@@ -1,0 +1,140 @@
+#!/usr/bin/python3
+"""Supervise the existing vendor WLAN stack; never reset the driver."""
+import os
+import signal
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+RUN = Path("/run/poco-wifi-v2")
+CONF = "/etc/wpa_supplicant/wpa_supplicant-wlan0.conf"
+HOOK = "/usr/local/sbin/poco-wifi-dhcp-hook"
+STOP = False
+
+
+def stop_signal(*_):
+    global STOP
+    STOP = True
+
+
+def mode():
+    try:
+        return Path("/run/network-mode").read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def command(args, **kwargs):
+    return subprocess.run(args, timeout=5, text=True, capture_output=True, **kwargs)
+
+
+def status():
+    try:
+        r = command(["wpa_cli", "-i", "wlan0", "status"])
+        return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+
+
+def associated_network(state):
+    if state.get("wpa_state") != "COMPLETED":
+        return None
+    # BSSID changes within the same configured network are normal roaming.
+    return (state.get("id"), state.get("ssid"))
+
+
+def notify(message):
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        if address.startswith("@"):
+            address = "\0" + address[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode(), address)
+
+
+def stop_child(child):
+    if child is not None and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def clear_lease():
+    subprocess.run([HOOK, "deconfig"], env=dict(os.environ, interface="wlan0"),
+                   timeout=10, check=True)
+
+
+def supervise():
+    os.umask(0o077)
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if mode() == "ethernet":
+        return 0
+    if not Path(CONF).is_file():
+        return 0
+    # Refuse to adopt/kill a supplicant started by the legacy service.
+    try:
+        if command(["wpa_cli", "-i", "wlan0", "ping"]).stdout.strip() == "PONG":
+            print("Existing supplicant detected; refusing to take over", flush=True)
+            return 78
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    subprocess.run(["/usr/local/sbin/poco-wifi", "_boot-recover"], check=True, timeout=10)
+    subprocess.run(["/usr/local/sbin/poco-wifi-start", "--hardware-only"],
+                   check=True, timeout=140)
+    if STOP or mode() == "ethernet":
+        return 0
+    wpa = subprocess.Popen(["wpa_supplicant", "-D", "nl80211", "-i", "wlan0", "-c", CONF])
+    dhcp = None
+    active = None
+    lost_since = None
+    retry_at = 0
+    ready = False
+    ready_deadline = time.monotonic() + 45
+    try:
+        while not STOP and mode() != "ethernet":
+            if wpa.poll() is not None:
+                print("Supplicant exited; systemd will retry", flush=True)
+                return 1
+            now = time.monotonic()
+            network = associated_network(status())
+            if network is None:
+                if lost_since is None:
+                    lost_since = now
+                if active is not None and now - lost_since >= 15:
+                    stop_child(dhcp)
+                    dhcp = None
+                    clear_lease()
+                    active = None
+                    print("Association lost; waiting for reassociation", flush=True)
+            else:
+                lost_since = None
+                if network != active:
+                    stop_child(dhcp)
+                    dhcp = None
+                    clear_lease()
+                    active = network
+                    retry_at = 0
+                    print("Associated; acquiring DHCP lease", flush=True)
+                if (dhcp is None or dhcp.poll() is not None) and now >= retry_at:
+                    dhcp = subprocess.Popen(["udhcpc", "-f", "-i", "wlan0",
+                                             "-p", str(RUN / "udhcpc.pid"), "-s", HOOK])
+                    retry_at = now + 10
+            if not ready and ((RUN / "lease.json").exists() or now >= ready_deadline):
+                notify("READY=1")
+                ready = True
+            time.sleep(2)
+        return 0
+    finally:
+        stop_child(dhcp)
+        stop_child(wpa)
+        clear_lease()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_signal)
+    signal.signal(signal.SIGINT, stop_signal)
+    raise SystemExit(supervise())

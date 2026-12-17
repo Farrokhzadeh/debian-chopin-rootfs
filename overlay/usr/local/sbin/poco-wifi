@@ -1,0 +1,404 @@
+#!/usr/bin/python3
+"""POCO Wi-Fi diagnostics and transactional WPA2-Personal configuration."""
+import argparse
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONF = Path("/etc/wpa_supplicant/wpa_supplicant-wlan0.conf")
+STORE = CONF.parent / ".poco-wifi"
+TIMER = "poco-wifi-config-rollback.timer"
+EXE = "/usr/local/sbin/poco-wifi"
+
+
+def run(args):
+    try:
+        r = subprocess.run(args, timeout=10, text=True, capture_output=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def cli(*args):
+    return run(["wpa_cli", "-i", "wlan0", *args])
+
+
+def status():
+    return dict(x.split("=", 1) for x in cli("status").splitlines() if "=" in x)
+
+
+def connected():
+    return status().get("wpa_state") == "COMPLETED" and bool(
+        run(["ip", "-4", "route", "show", "default", "dev", "wlan0"]))
+
+
+def digest(data):
+    return hashlib.sha256(data.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def read_private(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("Configuration must be a root-owned private regular file.")
+    return path.read_bytes().decode("utf-8", "surrogateescape")
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def clear_trial():
+    (STORE / "trial").unlink(missing_ok=True)
+    sync_dir(STORE)
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def write_private(path, data):
+    fd, tmp = tempfile.mkstemp(prefix=".poco-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        sync_dir(path.parent)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def locked():
+    if os.geteuid() != 0:
+        raise ValueError("Run configuration commands with sudo.")
+    os.umask(0o077)
+    STORE.mkdir(mode=0o700, exist_ok=True)
+    sync_dir(STORE.parent)
+    st = STORE.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
+        raise ValueError("Unsafe Wi-Fi staging directory.")
+    with (STORE / "lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def blocks(text):
+    """Return spans and SSIDs; refuse unfamiliar profile syntax instead of guessing."""
+    lines = text.splitlines(keepends=True)
+    start = None
+    profiles = []
+    for i, line in enumerate(lines):
+        if re.fullmatch(r"\s*network\s*=\s*\{\s*(?:#.*)?", line.rstrip("\r\n")):
+            if start is not None:
+                raise ValueError("Unsupported nested network block.")
+            start = i
+        elif start is not None and re.fullmatch(r"\s*\}\s*(?:#.*)?", line.rstrip("\r\n")):
+            vals = []
+            for j in range(start + 1, i):
+                m = re.match(r"\s*ssid\s*=\s*(.*)$", lines[j].rstrip("\r\n"))
+                if m:
+                    val = m[1].strip()
+                    quoted = re.fullmatch(r'"([^"]*)"(?:\s+#.*)?', val)
+                    hexd = re.fullmatch(r'([0-9a-fA-F]{2,64})(?:\s+#.*)?', val)
+                    if quoted:
+                        vals.append(quoted[1].encode("utf-8", "surrogateescape"))
+                    elif hexd and len(hexd[1]) % 2 == 0:
+                        vals.append(bytes.fromhex(hexd[1]))
+                    else:
+                        raise ValueError("Unsupported SSID encoding; edit manually.")
+            if len(vals) != 1:
+                raise ValueError("Each network needs exactly one supported SSID.")
+            profiles.append((start, i + 1, vals[0]))
+            start = None
+    if start is not None:
+        raise ValueError("Unterminated network block.")
+    return lines, profiles
+
+
+def name_bytes(ssid):
+    value = ssid.encode("utf-8", "surrogateescape")
+    if not 1 <= len(value) <= 32:
+        raise ValueError("SSID must be 1–32 bytes.")
+    return value
+
+
+def profile(text, ssid):
+    lines, profiles = blocks(text)
+    matches = [p for p in profiles if p[2] == name_bytes(ssid)]
+    if len(matches) != 1:
+        raise ValueError("SSID not found or ambiguous; use a unique saved SSID.")
+    return lines, profiles, matches[0]
+
+
+def add_profile(text, ssid, password, priority=0, hidden=False):
+    ssid = name_bytes(ssid)
+    if any(p[2] == ssid for p in blocks(text)[1]):
+        raise ValueError("SSID already exists.")
+    raw = password.encode("utf-8")
+    if re.fullmatch(rb"[0-9a-fA-F]{64}", raw):
+        psk = raw.decode().lower()
+    elif 8 <= len(raw) <= 63:
+        psk = hashlib.pbkdf2_hmac("sha1", raw, ssid, 4096, 32).hex()
+    else:
+        raise ValueError("WPA2 passphrase must be 8–63 bytes or a 64-digit hex PSK.")
+    return text.rstrip() + "\n\nnetwork={\n    ssid=" + ssid.hex() + (
+        "\n    key_mgmt=WPA-PSK\n    proto=RSN\n    psk=" + psk +
+        "\n    priority=" + str(priority) + ("\n    scan_ssid=1" if hidden else "") + "\n}\n")
+
+
+def remove_profile(text, ssid, active):
+    lines, profiles, (a, b, target) = profile(text, ssid)
+    # Only remove a different profile while the current one is known and retained.
+    if active is None or active == target or not any(p[2] == active for p in profiles):
+        raise ValueError("Refusing to remove an active profile or edit while active SSID is uncertain.")
+    return "".join(lines[:a] + lines[b:])
+
+
+def priority_profile(text, ssid, priority):
+    lines, _, (a, b, _) = profile(text, ssid)
+    part = [line for line in lines[a:b-1] if not re.match(r"\s*priority\s*=", line)]
+    part.append("    priority=" + str(priority) + "\n")
+    return "".join(lines[:a] + part + lines[b-1:])
+
+
+def staged():
+    live = read_private(CONF)
+    pending = STORE / "pending.conf"
+    if pending.exists():
+        if read_private(STORE / "base.sha256").strip() != digest(live):
+            raise ValueError("Live configuration changed; discard pending edits before retrying.")
+        return live, read_private(pending)
+    return live, live
+
+
+def save_stage(live, text):
+    write_private(STORE / "base.sha256", digest(live) + "\n")
+    write_private(STORE / "pending.conf", text)
+    print("Staged only. Run sudo poco-wifi apply to activate with automatic rollback.")
+
+
+def system(*args, check=True, timeout=20):
+    return subprocess.run(args, check=check, timeout=timeout)
+
+
+def ensure_no_trial():
+    if (STORE / "trial").exists():
+        raise ValueError("A configuration trial is active; confirm or rollback first.")
+
+
+def apply():
+    ensure_no_trial()
+    live, pending = staged()
+    if live == pending:
+        raise ValueError("No pending changes.")
+    if not connected():
+        raise ValueError("Start a configuration trial only while Wi-Fi is connected.")
+    write_private(STORE / "previous.conf", live)
+    write_private(STORE / "trial.boot", boot_id() + "\n")
+    write_private(STORE / "trial", "armed\n")
+    try:
+        system("systemd-run", "--collect", "--unit=poco-wifi-config-rollback",
+               "--on-active=180s", "--timer-property=AccuracySec=1s", EXE, "_rollback")
+        system("systemctl", "is-active", "--quiet", TIMER)
+    except Exception:
+        clear_trial()
+        raise
+    # Independent systemd job: disconnecting this SSH session cannot interrupt it.
+    system("systemd-run", "--collect", "--unit=poco-wifi-config-apply", "--no-block", EXE, "_activate")
+    print("Trial started. Reconnect and run sudo poco-wifi confirm within 3 minutes.")
+    print("Otherwise the old configuration is restored locally, including on the next boot.")
+
+
+def activate():
+    if read_private(STORE / "trial").strip() != "armed":
+        raise ValueError("No armed trial.")
+    system("systemctl", "is-active", "--quiet", TIMER)
+    live, pending = staged()
+    if live != read_private(STORE / "previous.conf"):
+        raise ValueError("Configuration changed before activation.")
+    write_private(CONF, pending)
+    if cli("reconfigure") != "OK":
+        raise ValueError("Supplicant rejected configuration; rollback remains armed.")
+    write_private(STORE / "trial", "applied\n")
+    print("Trial configuration loaded; awaiting confirmation.")
+
+
+def rollback():
+    if not (STORE / "trial").exists():
+        print("No active trial.")
+        return
+    previous = read_private(STORE / "previous.conf")
+    write_private(CONF, previous)
+    # If reconfigure fails or the restored connection never returns, restart
+    # the supervised service locally using the original configuration.
+    result = cli("reconfigure")
+    if result == "OK":
+        cli("reconnect")
+        for _ in range(25):
+            if connected():
+                break
+            time.sleep(1)
+        else:
+            system("systemctl", "restart", "poco-wifi.service", timeout=210)
+    else:
+        system("systemctl", "restart", "poco-wifi.service", timeout=210)
+    clear_trial()
+    system("systemctl", "stop", TIMER, check=False)
+    print("Original configuration restored; pending edits retained.")
+    if not connected():
+        print("Warning: association is not yet verified; local recovery may be needed.", file=sys.stderr)
+
+
+def boot_recover():
+    # Same-boot service restarts are legitimate during a trial, including a
+    # rollback-triggered restart while the CLI holds its transaction lock.
+    # Avoid acquiring that lock in the same boot.
+    if not (STORE / "trial").exists():
+        return
+    def previous_boot():
+        try:
+            return read_private(STORE / "trial.boot").strip() != boot_id()
+        except FileNotFoundError:
+            return True
+    if not previous_boot():
+        return
+    with locked():
+        if not (STORE / "trial").exists() or not previous_boot():
+            return
+        previous = read_private(STORE / "previous.conf")
+        write_private(CONF, previous)
+        clear_trial()
+        print("Restored unconfirmed Wi-Fi configuration from previous boot.")
+
+
+def confirm():
+    if not (STORE / "trial").exists() or read_private(STORE / "trial").strip() != "applied":
+        raise ValueError("No applied trial to confirm.")
+    if not connected():
+        raise ValueError("Wi-Fi is not connected; rollback remains armed.")
+    if read_private(CONF) != read_private(STORE / "pending.conf"):
+        raise ValueError("Live configuration changed during trial.")
+    # Under the lock, remove the marker first so a queued rollback is harmless.
+    clear_trial()
+    system("systemctl", "stop", TIMER, check=False)
+    for p in ("pending.conf", "base.sha256"):
+        (STORE / p).unlink(missing_ok=True)
+    print("Configuration confirmed. Previous private backup retained.")
+
+
+def bounded_priority(value):
+    n = int(value)
+    if not 0 <= n <= 9999:
+        raise argparse.ArgumentTypeError("priority must be 0–9999")
+    return n
+
+
+def main():
+    parser = argparse.ArgumentParser(description="POCO Wi-Fi management")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("status", "list", "logs", "scan", "pending", "apply", "confirm",
+                 "rollback", "discard", "reconnect", "_activate", "_rollback", "_boot-recover"):
+        sub.add_parser(name)
+    add = sub.add_parser("add", help="stage a WPA2-Personal network")
+    add.add_argument("ssid", nargs="?")
+    add.add_argument("--priority", type=bounded_priority, default=0)
+    add.add_argument("--hidden", action="store_true")
+    sub.add_parser("remove").add_argument("ssid")
+    pri = sub.add_parser("priority")
+    pri.add_argument("ssid")
+    pri.add_argument("priority", type=bounded_priority)
+    args = parser.parse_args()
+    cmd = args.command
+    if cmd == "_boot-recover":
+        boot_recover()
+        return
+    if cmd == "status":
+        fields = status()
+        fields.update(dict(x.split("=", 1) for x in cli("signal_poll").splitlines() if "=" in x))
+        print("POCO Wi-Fi status")
+        for label, key in [("State", "wpa_state"), ("SSID", "ssid"), ("Address", "ip_address"),
+                           ("Signal (dBm)", "RSSI"), ("Link (Mbps)", "LINKSPEED"),
+                           ("Frequency (MHz)", "FREQUENCY")]:
+            print(f"{label:18} {fields.get(key, 'unknown')}")
+        print(run(["ip", "-4", "route", "show", "default", "dev", "wlan0"]) or "No default route")
+        print("Service:", run(["systemctl", "show", "poco-wifi.service", "-p", "SubState", "--value"]) or "unknown")
+    elif cmd == "logs":
+        print(run(["journalctl", "-u", "poco-wifi.service", "-n", "50", "--no-pager"]))
+    elif cmd == "list":
+        print(cli("list_networks") or "Supplicant unavailable")
+    elif cmd == "scan":
+        if cli("scan") != "OK":
+            raise ValueError("Scan request failed.")
+        time.sleep(4)
+        print(cli("scan_results") or "No scan results")
+    elif cmd == "reconnect":
+        if cli("reconnect") != "OK":
+            raise ValueError("Reconnect request failed.")
+        print("Reconnection requested.")
+    else:
+        with locked():
+            if cmd in ("rollback", "_rollback"):
+                rollback()
+                return
+            if cmd == "_activate":
+                activate()
+                return
+            if cmd == "confirm":
+                confirm()
+                return
+            if cmd == "apply":
+                apply()
+                return
+            ensure_no_trial()
+            if cmd == "discard":
+                for p in ("pending.conf", "base.sha256"):
+                    (STORE / p).unlink(missing_ok=True)
+                print("Pending changes discarded.")
+                return
+            live, text = staged()
+            if cmd == "pending":
+                for a, b, ssid in blocks(text)[1]:
+                    lines = text.splitlines()[a:b]
+                    p = next((x.strip().split("=", 1)[1].strip() for x in lines
+                              if re.match(r"\s*priority\s*=", x)), "0")
+                    print(repr(ssid.decode("utf-8", "backslashreplace")), "priority", p)
+                print("Pending changes:", "yes" if text != live else "no")
+                return
+            if cmd == "add":
+                if not sys.stdin.isatty() or not sys.stderr.isatty():
+                    raise ValueError("Add requires an interactive terminal for private password entry.")
+                ssid = args.ssid if args.ssid is not None else input("SSID: ")
+                password = getpass.getpass("Wi-Fi password: ")
+                text = add_profile(text, ssid, password, args.priority, args.hidden)
+                del password
+            elif cmd == "remove":
+                st = status()
+                current = st.get("ssid") if st.get("wpa_state") == "COMPLETED" else None
+                text = remove_profile(text, args.ssid, name_bytes(current) if current else None)
+            elif cmd == "priority":
+                text = priority_profile(text, args.ssid, args.priority)
+            save_stage(live, text)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        # Never print configuration text or passphrase in diagnostics.
+        print("Error:", e if isinstance(e, ValueError) else type(e).__name__, file=sys.stderr)
+        raise SystemExit(1)
