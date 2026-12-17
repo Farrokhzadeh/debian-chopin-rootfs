@@ -4,7 +4,7 @@ Debian 12 (Bookworm) ARM64 root filesystem builder and device integration for
 the **POCO X3 GT / Redmi Note 10 Pro 5G** (`chopin`, MediaTek MT6891/MT6893).
 
 This project builds the Debian userspace used with the
-[Chopin Docker kernel](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker).
+[Chopin Linux kernel](https://github.com/Farrokhzadeh/chopin-linux-kernel).
 It is not a replacement kernel, Android ROM or universal flashable image.
 
 ## What it provides
@@ -14,13 +14,17 @@ It is not a replacement kernel, Android ROM or universal flashable image.
 - POCO Battery Guard v2: 60–65% power-path hold, temperature protection and 30–70% fallback
 - MediaTek vendor Wi-Fi integration, persistent DHCP supervision and hardware button control
 - Wi-Fi diagnostics and staged WPA2 profile management (see [network supervision](docs/NETWORK.md))
-- Bundled ARM64 vendor mapping and haptic helpers, plus a boot-image repacking wrapper
+- Bundled ARM64 vendor mapping and haptic helpers, plus a standalone kernel-only boot-image packer
 - Debian v1.1.1 init source with opt-in network rescue
-- A single supported builder, a reviewable filesystem overlay and CI checks
+- A single supported builder, a reviewable filesystem overlay and local automated checks
 
 The original deployment used a Chopin phone and a compatible Xiaomi Android
 vendor firmware. Hardware compatibility depends on the kernel, firmware,
-partition layout and boot init. This refactor has not been boot-tested.
+partition layout and boot init. Wi-Fi supervision, DHCP recovery and the shared Bluetooth/WLAN calibration
+sequence have been tested on a running Chopin installation, including a
+reboot. Full rootfs installation, the latest serial-device timeout change,
+physical multi-AP failover and real configuration rollback across power loss
+still require hardware validation.
 
 ## Quick build (Ubuntu / WSL2)
 
@@ -76,7 +80,7 @@ still requires the device-specific boot and firmware inputs below.
 
 | Component | Source / requirement |
 |---|---|
-| Kernel | [Chopin Docker kernel](https://github.com/Farrokhzadeh/kernel_xiaomi_chopin_docker) |
+| Kernel | [Chopin Linux kernel](https://github.com/Farrokhzadeh/chopin-linux-kernel) |
 | Debian boot init | Included: `boot/initramfs/init` (v1.1.1, opt-in rescue) |
 | Full DTB, BusyBox ramdisk and boot header | Known-working device-specific base boot image |
 | Vendor mapping helper | Bundled ARM64 executable; device layout must match |
@@ -87,6 +91,33 @@ still requires the device-specific boot and firmware inputs below.
 See [bundled assets](assets/README.md), [hardware integration](docs/HARDWARE.md)
 and [boot image packaging](docs/BOOT-IMAGE.md). Only the two original custom hardware helpers are bundled, unchanged.
 Other binary artifacts and raw device backups are not redistributed.
+
+## Repack a boot image (kernel upgrade)
+
+Download and verify the kernel build from the
+[Chopin Linux kernel repository](https://github.com/Farrokhzadeh/chopin-linux-kernel/actions).
+Use a known-working Android boot header v2 image from your own device.
+
+```bash
+./scripts/repack-boot.sh Image.gz boot-original.img boot-new.img
+```
+
+The packer uses Bash and Python 3 only. MagiskBoot, QEMU, sudo and a rootfs
+build are not required for packing. It replaces the kernel while preserving
+the original compressed ramdisk, full DTB, command line, load addresses and
+other non-kernel components. It updates kernel-dependent header fields,
+alignment and the Android boot ID. It does not patch init, change USB
+configuration, sign images or flash partitions.
+
+AVB-footer images are rejected by default. For a separate signing workflow,
+`--unsigned` explicitly produces an unsigned intermediate, not a flash-ready
+image. Do not reuse an old AVB signature or flash an unsigned candidate
+without establishing bootloader compatibility. The packer has synthetic
+tests, but has not yet been validated against a real device boot image.
+Keep off-device partition backups and independent recovery access.
+
+See [boot image packaging](docs/BOOT-IMAGE.md) for supported inputs and
+verification details.
 
 ## Installing the root filesystem
 
@@ -122,7 +153,7 @@ docs/                    Hardware and boot notes
 
 ## Local validation
 
-Run `make check` locally to validate battery, haptic and network tests, script syntax,
+Run `make check` locally to validate boot-packer, battery, haptic and network tests, script syntax,
 service executable paths and bundled binary checksums. Run `make build` to
 build the rootfs. No GitHub Actions workflows are configured.
 
@@ -134,7 +165,7 @@ physical hardware functionality must be verified separately.
 This is an enthusiast project, not an official Xiaomi or Debian release.
 Debian packages retain their original licenses. Thanks to the Debian,
 MediaTek/Linux and [ChopinKernels](https://github.com/ChopinKernels)
-communities, and [Magisk](https://github.com/topjohnwu/Magisk) for boot tools.
+communities, and [Magisk](https://github.com/topjohnwu/Magisk) for the boot tools used in earlier versions.
 No new license is asserted for the imported device scripts until their
 ownership and licensing are confirmed.
 
