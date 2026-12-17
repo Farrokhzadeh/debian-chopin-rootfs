@@ -20,6 +20,11 @@ section offset, Android boot ID and alignment. No init or USB patch is applied.
 The old four-argument MagiskBoot interface and POCO_USE_REPO_INIT option
 have been removed.
 
+Both raw flattened device trees and Android DT table version 0 containers
+(such as the stock Chopin table with magic 0xd7b7ab1e) are supported. Table
+headers, entry bounds and embedded FDT magic/size are checked; the complete
+original DTB section is retained byte-for-byte, including its table metadata.
+
 For a base with an AVB footer, packing refuses by default. Only when preparing
 an explicitly unsigned intermediate image for a separate verified signing
 workflow may you use:
