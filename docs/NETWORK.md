@@ -80,3 +80,14 @@ startup decreased from 75.2 seconds to 13.2 seconds; full boot target timing
 remained about 103 seconds because of other startup dependencies. Vendor
 modules remain out-of-tree and this result is not a guarantee for every
 firmware or kernel version.
+
+## Headless serial-device startup timeout
+
+When the headless system runs without udev readiness notifications, the
+kernel's ttyS0 can exist while systemd still waits for dev-ttyS0.device.
+The generated serial getty then delays getty.target by the default
+90-second device timeout. Bound that one device job to 10 seconds;
+do not mask the serial getty or change the kernel console parameters.
+The timeout does not create an interactive serial login on a system where
+the device is not registered. UART access can be configured separately
+when a physical serial connection is available.
