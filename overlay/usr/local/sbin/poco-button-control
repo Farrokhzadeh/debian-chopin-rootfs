@@ -5,13 +5,14 @@ import fcntl
 import os
 from pathlib import Path
 import struct
+import select
 import subprocess
 import time
 
 DEVICE_ROOT = Path("/sys/class/input")
 INPUT_ROOT = Path("/dev/input")
 KEYS = {115: "reboot", 116: "poweroff"}
-HOLD_SECONDS = 2.0
+HOLD_SECONDS = 5.0
 EVENT = struct.Struct("@llHHi")  # Linux struct input_event on arm64.
 EV_SYN, EV_KEY = 0, 1
 SYN_REPORT, SYN_DROPPED = 0, 3
@@ -23,11 +24,25 @@ class HoldController:
         self.held = {}
         self.cancelled = False
         self.desynced = False
+        self.acknowledged = False
+
+    def deadline(self):
+        if self.desynced or self.cancelled or self.acknowledged or len(self.held) != 1:
+            return None
+        return next(iter(self.held.values())) + HOLD_SECONDS
+
+    def ready(self, now):
+        deadline = self.deadline()
+        if deadline is None or now < deadline:
+            return None
+        self.acknowledged = True
+        return KEYS[next(iter(self.held))]
 
     def event(self, kind, code, value, now):
         if kind == EV_SYN:
             if code == SYN_DROPPED:
                 self.held.clear()
+                self.acknowledged = False
                 self.cancelled = False
                 self.desynced = True
             elif code == SYN_REPORT and self.desynced:
@@ -40,6 +55,8 @@ class HoldController:
                 return None
             if self.held:
                 self.cancelled = True
+            else:
+                self.acknowledged = False
             self.held[code] = now
             return None
         if value != 0 or code not in self.held:
@@ -48,6 +65,7 @@ class HoldController:
         allowed = not self.cancelled and not self.held
         if not self.held:
             self.cancelled = False
+            self.acknowledged = False
         if allowed and now - start >= HOLD_SECONDS:
             return KEYS[code]
         return None
@@ -64,6 +82,15 @@ def keypad_path(root=DEVICE_ROOT, dev=INPUT_ROOT):
     if len(matches) != 1:
         raise OSError(f"Expected one MediaTek keypad, found {len(matches)}")
     return matches[0]
+
+
+def notify_ready(action):
+    print(f"Hold ready: {action}; release to confirm", flush=True)
+    try:
+        subprocess.run(["/usr/local/sbin/poco-haptic", "button-ready"],
+                       timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Button readiness haptic failed: {exc}", flush=True)
 
 
 def request_action(action):
@@ -91,6 +118,16 @@ def main():
             monotonic_events = False
         print(f"Listening to {path}; action only on release after {HOLD_SECONDS:g}s", flush=True)
         while True:
+            deadline = controller.deadline()
+            timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            readable, _, _ = select.select([device], [], [], timeout)
+            if not readable:
+                ready = controller.ready(time.monotonic())
+                if ready:
+                    notify_ready(ready)
+                continue
+            # Always process pending input (including release or cancellation)
+            # before a readiness notification, even when the deadline has passed.
             data = device.read(EVENT.size * 16)
             if not data or len(data) % EVENT.size:
                 raise OSError("Keypad stream interrupted")

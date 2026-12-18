@@ -18,6 +18,8 @@ assert events({"power": True}, {}) == []
 assert events({"bypass": False}, {"bypass": True}) == ["bypass"]
 assert events({}, {"wifi-restored": True}) == []
 assert events({"wifi-restored": False}, {"wifi-restored": True}) == ["wifi-restored"]
+assert m["PATTERNS"]["button-ready"] == (120,)
+assert "button-ready" not in m["OPTIONAL"]
 assert all(0 < ms <= 300 for p in m["PATTERNS"].values() for ms in p)
 # Verify the urgent lock can wait for prior playback without indefinite blocking.
 import configparser

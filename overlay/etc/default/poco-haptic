@@ -9,3 +9,4 @@ low-battery = yes
 critical = yes
 wifi-restored = no
 button = no
+button-ready = yes

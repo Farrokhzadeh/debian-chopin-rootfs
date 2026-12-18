@@ -18,7 +18,7 @@ PATTERNS = {
     "charger-connected": (60,), "charger-lost": (180, 150, 60),
     "bypass": (40, 100, 40), "low-battery": (200, 150, 200, 150, 200),
     "critical": (80, 120, 80, 120, 80, 120, 300),
-    "wifi-restored": (40, 100, 100), "button": (35,),
+    "wifi-restored": (40, 100, 100), "button": (35,), "button-ready": (120,),
 }
 OPTIONAL = {"bypass", "wifi-restored", "button"}
 LIFECYCLE = {"shutdown", "reboot"}
@@ -59,14 +59,15 @@ def emit(event, c, force=False):
         return False
     RUN.mkdir(mode=0o755, exist_ok=True)
     with (RUN / "play.lock").open("a") as lock:
-        if not acquire_playback(lock, LIFECYCLE_LOCK_TIMEOUT if event in LIFECYCLE else 0):
-            if event in LIFECYCLE:
-                raise OSError("Lifecycle haptic playback lock stayed busy")
+        wait = LIFECYCLE_LOCK_TIMEOUT if event in LIFECYCLE else (0.25 if event == "button-ready" else 0)
+        if not acquire_playback(lock, wait):
+            if event in LIFECYCLE or event == "button-ready":
+                raise OSError(f"{event} haptic playback lock stayed busy")
             return False
         stamp = RUN / "last.json"
         last = read_json(stamp)
         now = time.monotonic()
-        cooldown = 0.25 if event == "button" else 60
+        cooldown = 0.25 if event in ("button", "button-ready") else 60
         if not force and now - last.get(event, -10000) < cooldown:
             return False
         devices = [p for p in Path("/sys/bus/i2c/devices").glob("*")
