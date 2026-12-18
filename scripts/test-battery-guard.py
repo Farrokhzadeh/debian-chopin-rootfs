@@ -139,8 +139,14 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(g.hold_verified(s, g.DEFAULTS))
         for change in (dict(cool_mode=0), dict(effective_fcc=1000000),
                        dict(pump_active=True), dict(main_battery_current_ua=125000),
-                       dict(input_current_ua=0), dict(suspend=1)):
+                       dict(input_current_ua=0), dict(suspend=1), dict(current=21000)):
             self.assertFalse(g.hold_verified(dict(s, **change), g.DEFAULTS))
+
+    def test_low_battery_warns_when_connected_and_draining(self):
+        self.assertTrue(g.low_battery_unpowered(snapshot(capacity=20, current=21000), g.DEFAULTS))
+        self.assertTrue(g.low_battery_unpowered(snapshot(capacity=20, external=False), g.DEFAULTS))
+        self.assertFalse(g.low_battery_unpowered(snapshot(capacity=20, current=0), g.DEFAULTS))
+        self.assertFalse(g.low_battery_unpowered(snapshot(capacity=21, current=21000), g.DEFAULTS))
 
     def test_config_and_malformed(self):
         with tempfile.TemporaryDirectory() as d:

@@ -303,11 +303,16 @@ def hold_verified(s, c):
             and s.get("pump_active") is False and s.get("cool_mode") == 1
             and s.get("effective_fcc") == 0 and s.get("main_battery_current_ua") == 0
             and (s.get("input_current_ua") or 0) > 0
-            and s["current"] is not None and abs(s["current"]) <= c["hold_current_ma"] * 1000)
+            and power_ok(s) and abs(s["current"]) <= c["hold_current_ma"] * 1000)
 
 
 def draining(s):
     return s["current"] is not None and s["current"] > 20000
+
+
+def low_battery_unpowered(s, c):
+    return (s["capacity"] is not None and s["capacity"] <= c["warning"]
+            and (s["external"] is False or (s["external"] is True and draining(s))))
 
 
 def safe_shutdown(hw, c):
@@ -372,7 +377,7 @@ def main():
                 transitions += 1
                 LOG.info("Mode %s -> %s; capacity=%s temp=%s external=%s", previous, mode,
                          actual["capacity"], actual["temp"], actual["external"])
-            if (actual["external"] is False or (mode in ("recover", "charge", "fallback_charge", "fault") and draining(actual))) and actual["capacity"] is not None and actual["capacity"] <= c["warning"]:
+            if low_battery_unpowered(actual, c):
                 if not policy.warned:
                     LOG.warning("Low battery without effective external power: %d%%", actual["capacity"])
                     policy.warned = True
